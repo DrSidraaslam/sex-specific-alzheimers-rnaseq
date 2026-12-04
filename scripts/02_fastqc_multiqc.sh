@@ -41,5 +41,11 @@ fastqc \
     --threads "$THREADS" \
     --outdir "$OUTPUT_DIR" \
     "${files[@]}"
+    
+# Aggregate FastQC reports across all samples
+multiqc "$OUTPUT_DIR" \
+    --module fastqc \
+    --outdir "$OUTPUT_DIR" \
+    --force
 
-echo "FastQC analysis completed."
+echo "FastQC and MultiQC analysis completed."
