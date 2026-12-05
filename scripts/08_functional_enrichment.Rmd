@@ -1,0 +1,835 @@
+---
+title: "Pathway and Cell-type Enrichment Analysis"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+---
+
+# Overview
+
+Functional enrichment analysis was performed across
+four differential expression contrasts.
+
+Biological pathways were assessed using Reactome
+gene set enrichment analysis, while cell-type
+enrichment was evaluated using marker genes derived
+from human prefrontal cortex single-nucleus RNA
+sequencing data.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(ReactomePA)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(bc3net)
+library(ggplot2)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+source(file.path(root, "scripts", "config.R"))
+
+input_dir <- file.path(
+  root, "results", "DESeq2"
+)
+
+output_dir <- file.path(
+  root, "results", "functional_enrichment"
+)
+
+reactome_dir <- file.path(
+  output_dir, "Reactome"
+)
+
+cell_dir <- file.path(
+  output_dir, "cell_type"
+)
+
+dir.create(
+  reactome_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+dir.create(
+  cell_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+fdr_threshold <- 0.05
+
+set.seed(42)
+```
+
+# Load differential expression results
+
+```{r load-data}
+de_results <- readRDS(
+  file.path(
+    input_dir,
+    "all_DESeq2_results.rds"
+  )
+)
+
+gsea_rankings <- readRDS(
+  file.path(
+    input_dir,
+    "GSEA_Wald_statistic_rankings.rds"
+  )
+)
+
+contrasts <- c(
+  "AD_F_vs_ND_F",
+  "AD_M_vs_ND_M",
+  "AD_F_vs_AD_M",
+  "ND_F_vs_ND_M"
+)
+
+stopifnot(
+  all(contrasts %in% names(de_results)),
+  all(contrasts %in% names(gsea_rankings))
+)
+
+contrast_labels <- c(
+  AD_F_vs_ND_F = "ADD vs CU (Female)",
+  AD_M_vs_ND_M = "ADD vs CU (Male)",
+  AD_F_vs_AD_M = "Female vs Male (ADD)",
+  ND_F_vs_ND_M = "Female vs Male (CU)"
+)
+```
+
+# Reactome gene set enrichment analysis
+
+Genes were ranked using DESeq2 Wald statistics.
+Reactome pathways containing between 10 and 500
+genes were evaluated.
+
+Pathways with an adjusted p-value below 0.05
+were considered significantly enriched.
+
+## Convert Ensembl IDs to Entrez IDs
+
+```{r entrez-mapping}
+prepare_gene_ranking <- function(ranking) {
+
+  ranking <- ranking[
+    is.finite(ranking)
+  ]
+
+  ensembl_ids <- sub(
+    "\\.[0-9]+$",
+    "",
+    names(ranking)
+  )
+
+  if (anyDuplicated(ensembl_ids)) {
+    stop("Duplicate Ensembl IDs in gene ranking.")
+  }
+
+  valid_ids <- intersect(
+    ensembl_ids,
+    AnnotationDbi::keys(
+      org.Hs.eg.db,
+      keytype = "ENSEMBL"
+    )
+  )
+
+  if (length(valid_ids) == 0L) {
+    stop("No valid Ensembl IDs for Entrez mapping.")
+  }
+
+  mapping <- AnnotationDbi::select(
+    org.Hs.eg.db,
+    keys = valid_ids,
+    columns = "ENTREZID",
+    keytype = "ENSEMBL"
+  )
+
+  mapping <- unique(
+    mapping[
+      !is.na(mapping$ENTREZID),
+      ,
+      drop = FALSE
+    ]
+  )
+
+  # Retain unambiguous Ensembl-to-Entrez mappings
+  ambiguous <- names(
+    which(table(mapping$ENSEMBL) > 1L)
+  )
+
+  mapping <- mapping[
+    !mapping$ENSEMBL %in% ambiguous,
+    ,
+    drop = FALSE
+  ]
+
+  rank_df <- data.frame(
+    ENSEMBL = ensembl_ids,
+    Wald_statistic = unname(ranking),
+    stringsAsFactors = FALSE
+  )
+
+  rank_df <- merge(
+    rank_df,
+    mapping,
+    by = "ENSEMBL"
+  )
+
+  # Resolve duplicate Entrez IDs using the largest
+  # absolute Wald statistic
+  rank_df <- rank_df[
+    order(
+      -abs(rank_df$Wald_statistic),
+      rank_df$ENSEMBL
+    ),
+    ,
+    drop = FALSE
+  ]
+
+  rank_df <- rank_df[
+    !duplicated(rank_df$ENTREZID),
+    ,
+    drop = FALSE
+  ]
+
+  rank_df <- rank_df[
+    order(
+      -rank_df$Wald_statistic,
+      rank_df$ENTREZID
+    ),
+    ,
+    drop = FALSE
+  ]
+
+  gene_list <- rank_df$Wald_statistic
+
+  names(gene_list) <- rank_df$ENTREZID
+
+  stopifnot(
+    !anyDuplicated(names(gene_list)),
+    all(is.finite(gene_list)),
+    length(gene_list) >= 10L
+  )
+
+  list(
+    ranking = gene_list,
+    mapping = rank_df
+  )
+}
+```
+
+## Perform Reactome GSEA
+
+```{r reactome-gsea}
+reactome_results <- list()
+reactome_tables <- list()
+reactome_summary <- list()
+
+for (contrast in contrasts) {
+
+  message("Reactome GSEA: ", contrast)
+
+  prepared <- prepare_gene_ranking(
+    gsea_rankings[[contrast]]
+  )
+
+  gene_list <- prepared$ranking
+
+  write.csv(
+    prepared$mapping,
+    file.path(
+      reactome_dir,
+      paste0(contrast, "_Entrez_ranking.csv")
+    ),
+    row.names = FALSE
+  )
+
+  set.seed(42)
+
+  gsea <- ReactomePA::gsePathway(
+    geneList = gene_list,
+    organism = "human",
+    minGSSize = 10,
+    maxGSSize = 500,
+    pvalueCutoff = 1,
+    pAdjustMethod = "BH",
+    verbose = FALSE,
+    seed = TRUE
+  )
+
+  if (is.null(gsea)) {
+    stop(
+      "Reactome GSEA returned no result object: ",
+      contrast
+    )
+  }
+
+  result_df <- as.data.frame(gsea)
+
+  significant <- result_df[
+    !is.na(result_df$p.adjust) &
+      result_df$p.adjust < fdr_threshold,
+    ,
+    drop = FALSE
+  ]
+
+  write.csv(
+    result_df,
+    file.path(
+      reactome_dir,
+      paste0(contrast, "_Reactome_all.csv")
+    ),
+    row.names = FALSE
+  )
+
+  write.csv(
+    significant,
+    file.path(
+      reactome_dir,
+      paste0(contrast, "_Reactome_significant.csv")
+    ),
+    row.names = FALSE
+  )
+
+  reactome_results[[contrast]] <- gsea
+
+  reactome_tables[[contrast]] <- result_df
+
+  reactome_summary[[contrast]] <- data.frame(
+    Contrast = contrast,
+    Input_genes = length(gsea_rankings[[contrast]]),
+    Mapped_genes = length(gene_list),
+    Tested_pathways = nrow(result_df),
+    Significant_pathways = nrow(significant),
+    Positive_NES = sum(significant$NES > 0),
+    Negative_NES = sum(significant$NES < 0)
+  )
+}
+
+saveRDS(
+  reactome_results,
+  file.path(
+    reactome_dir,
+    "Reactome_GSEA_results.rds"
+  )
+)
+
+reactome_summary_df <- do.call(
+  rbind,
+  reactome_summary
+)
+
+rownames(reactome_summary_df) <- NULL
+
+write.csv(
+  reactome_summary_df,
+  file.path(
+    reactome_dir,
+    "Reactome_GSEA_summary.csv"
+  ),
+  row.names = FALSE
+)
+
+reactome_summary_df
+```
+
+## Reactome pathway visualization
+
+```{r reactome-plots, fig.width=10, fig.height=8}
+for (contrast in contrasts) {
+
+  result_df <- reactome_tables[[contrast]]
+
+  significant <- result_df[
+    !is.na(result_df$p.adjust) &
+      result_df$p.adjust < fdr_threshold,
+    ,
+    drop = FALSE
+  ]
+
+  if (nrow(significant) == 0L) {
+
+    message(
+      "No significant Reactome pathways: ",
+      contrast
+    )
+
+    next
+  }
+
+  positive <- significant[
+    significant$NES > 0,
+    ,
+    drop = FALSE
+  ]
+
+  negative <- significant[
+    significant$NES < 0,
+    ,
+    drop = FALSE
+  ]
+
+  positive <- head(
+    positive[order(positive$p.adjust), ],
+    10
+  )
+
+  negative <- head(
+    negative[order(negative$p.adjust), ],
+    10
+  )
+
+  plot_data <- rbind(
+    positive,
+    negative
+  )
+
+  plot_data$Direction <- ifelse(
+    plot_data$NES > 0,
+    "Positive enrichment",
+    "Negative enrichment"
+  )
+
+  plot_data$Pathway <- paste0(
+    plot_data$Description,
+    " [", plot_data$ID, "]"
+  )
+
+  plot_data$Pathway <- factor(
+    plot_data$Pathway,
+    levels = unique(
+      plot_data$Pathway[
+        order(plot_data$NES)
+      ]
+    )
+  )
+
+  plot_data$Significance <- -log10(
+    pmax(
+      plot_data$p.adjust,
+      .Machine$double.xmin
+    )
+  )
+
+  p <- ggplot(
+    plot_data,
+    aes(
+      x = NES,
+      y = Pathway,
+      color = Direction,
+      size = Significance
+    )
+  ) +
+    geom_point() +
+    geom_vline(
+      xintercept = 0,
+      linetype = "dashed"
+    ) +
+    scale_color_manual(
+      values = c(
+        "Positive enrichment" = "#B2182B",
+        "Negative enrichment" = "#2166AC"
+      )
+    ) +
+    labs(
+      title = contrast_labels[[contrast]],
+      x = "Normalized enrichment score",
+      y = NULL,
+      color = NULL,
+      size = expression(-log[10]~FDR)
+    ) +
+    theme_publication()
+
+  print(p)
+
+  save_plot(
+    p,
+    file.path(
+      reactome_dir,
+      paste0(contrast, "_Reactome_GSEA")
+    ),
+    width = 12,
+    height = 8
+  )
+}
+```
+
+# Cell-type enrichment analysis
+
+Cell-type enrichment was assessed using marker
+genes derived from human prefrontal cortex
+single-nucleus RNA sequencing data
+(Mathys et al., 2019).
+
+Enrichment was evaluated using the enrichment
+function in the bc3net package, followed by
+false discovery rate correction.
+
+## Load cell-type marker genes
+
+```{r cell-markers}
+marker_file <- file.path(
+  root,
+  "references",
+  "marker.txt"
+)
+
+markers <- read.delim(
+  marker_file,
+  header = TRUE,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+required_columns <- c(
+  "ensembl_gene_id",
+  "Enrichment"
+)
+
+stopifnot(
+  all(required_columns %in% colnames(markers))
+)
+
+markers$ensembl_gene_id <- sub(
+  "\\.[0-9]+$",
+  "",
+  markers$ensembl_gene_id
+)
+
+markers$Enrichment <- trimws(
+  markers$Enrichment
+)
+
+markers <- markers[
+  !is.na(markers$ensembl_gene_id) &
+    nzchar(markers$ensembl_gene_id) &
+    !is.na(markers$Enrichment),
+  ,
+  drop = FALSE
+]
+
+cell_type_labels <- c(
+  Ast = "Astrocytes",
+  End = "Endothelial cells",
+  Ex = "Excitatory neurons",
+  In = "Inhibitory neurons",
+  Mic = "Microglia",
+  Oli = "Oligodendrocytes",
+  Opc = "Oligodendrocyte precursor cells",
+  Per = "Pericytes"
+)
+
+markers <- markers[
+  markers$Enrichment %in%
+    names(cell_type_labels),
+  ,
+  drop = FALSE
+]
+
+markers <- unique(
+  markers[, required_columns]
+)
+
+cell_gene_sets <- split(
+  markers$ensembl_gene_id,
+  markers$Enrichment
+)
+
+cell_gene_sets <- lapply(
+  cell_gene_sets,
+  unique
+)
+
+if (!all(names(cell_type_labels) %in%
+         names(cell_gene_sets))) {
+  stop("One or more expected cell types are missing.")
+}
+
+marker_summary <- data.frame(
+  Cell_type = unname(
+    cell_type_labels[names(cell_gene_sets)]
+  ),
+  Marker_genes = lengths(cell_gene_sets)
+)
+
+write.csv(
+  marker_summary,
+  file.path(
+    cell_dir,
+    "cell_marker_summary.csv"
+  ),
+  row.names = FALSE
+)
+
+message(
+  "Unique reference marker genes: ",
+  length(unique(markers$ensembl_gene_id))
+)
+
+marker_summary
+```
+
+## Perform cell-type enrichment
+
+```{r cell-enrichment}
+cell_results <- list()
+
+for (contrast in contrasts) {
+
+  message("Cell-type enrichment: ", contrast)
+
+  res <- de_results[[contrast]]$results
+
+  res$ENSEMBL <- sub(
+    "\\.[0-9]+$",
+    "",
+    res$ENSEMBL
+  )
+
+  # Contrast-specific background of genes eligible
+  # for differential expression significance
+  background <- unique(
+    res$ENSEMBL[
+      !is.na(res$padj) &
+        !is.na(res$ENSEMBL) &
+        nzchar(res$ENSEMBL)
+    ]
+  )
+
+  # Significant DEGs
+  deg <- unique(
+    res$ENSEMBL[
+      !is.na(res$padj) &
+        res$padj < fdr_threshold
+    ]
+  )
+
+  deg <- intersect(
+    deg,
+    background
+  )
+
+  if (length(background) == 0L) {
+    stop("Empty gene background: ", contrast)
+  }
+
+  gene_sets <- lapply(
+    cell_gene_sets,
+    function(x) intersect(x, background)
+  )
+
+  if (length(deg) == 0L ||
+      length(deg) == length(background)) {
+
+    # Enrichment is not informative when no genes
+    # or all background genes are selected
+    enrichment_df <- data.frame(
+      TermID = names(gene_sets),
+      genes = vapply(
+        gene_sets,
+        function(x) length(intersect(x, deg)),
+        integer(1)
+      ),
+      all = lengths(gene_sets),
+      pval = NA_real_,
+      padj = NA_real_
+    )
+
+  } else {
+
+    enrichment_df <- as.data.frame(
+      bc3net::enrichment(
+        genes = deg,
+        reference = background,
+        genesets = gene_sets,
+        adj = "fdr",
+        verbose = FALSE
+      )
+    )
+  }
+
+  enrichment_df$Cell_type <- unname(
+    cell_type_labels[
+      as.character(enrichment_df$TermID)
+    ]
+  )
+
+  enrichment_df$Contrast <- contrast
+
+  enrichment_df$Background_genes <-
+    length(background)
+
+  enrichment_df$DEG_count <-
+    length(deg)
+
+  enrichment_df$Expected_overlap <-
+    enrichment_df$DEG_count *
+    enrichment_df$all /
+    enrichment_df$Background_genes
+
+  enrichment_df$Fold_enrichment <- ifelse(
+    enrichment_df$Expected_overlap > 0,
+    enrichment_df$genes /
+      enrichment_df$Expected_overlap,
+    NA_real_
+  )
+
+  enrichment_df$Significant <-
+    !is.na(enrichment_df$padj) &
+    enrichment_df$padj < fdr_threshold
+
+  write.csv(
+    enrichment_df,
+    file.path(
+      cell_dir,
+      paste0(contrast, "_cell_enrichment.csv")
+    ),
+    row.names = FALSE
+  )
+
+  cell_results[[contrast]] <- enrichment_df
+}
+
+cell_enrichment_df <- do.call(
+  rbind,
+  cell_results
+)
+
+rownames(cell_enrichment_df) <- NULL
+
+write.csv(
+  cell_enrichment_df,
+  file.path(
+    cell_dir,
+    "all_cell_type_enrichment.csv"
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  cell_enrichment_df[
+    cell_enrichment_df$Significant,
+    ,
+    drop = FALSE
+  ],
+  file.path(
+    cell_dir,
+    "significant_cell_type_enrichment.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  cell_results,
+  file.path(
+    cell_dir,
+    "cell_type_enrichment_results.rds"
+  )
+)
+
+cell_enrichment_df
+```
+
+## Cell-type enrichment visualization
+
+```{r cell-enrichment-plot, fig.width=10, fig.height=6}
+plot_data <- cell_enrichment_df
+
+plot_data$Contrast <- factor(
+  plot_data$Contrast,
+  levels = contrasts,
+  labels = unname(
+    contrast_labels[contrasts]
+  )
+)
+
+plot_data$Cell_type <- factor(
+  plot_data$Cell_type,
+  levels = rev(
+    unname(cell_type_labels)
+  )
+)
+
+plot_data$Significance <- -log10(
+  pmax(
+    plot_data$padj,
+    .Machine$double.xmin
+  )
+)
+
+plot_data$Label <- ifelse(
+  plot_data$Significant,
+  "*",
+  ""
+)
+
+p_cell <- ggplot(
+  plot_data,
+  aes(
+    x = Contrast,
+    y = Cell_type,
+    fill = Significance
+  )
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.5
+  ) +
+  geom_text(
+    aes(label = Label),
+    size = 5
+  ) +
+  scale_fill_gradient(
+    low = "white",
+    high = "#B2182B",
+    na.value = "grey85"
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    fill = expression(-log[10]~FDR),
+    caption = "* FDR < 0.05; grey = not evaluated"
+  ) +
+  theme_publication() +
+  theme(
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1
+    ),
+    panel.grid = element_blank()
+  )
+
+p_cell
+
+save_plot(
+  p_cell,
+  file.path(
+    cell_dir,
+    "cell_type_enrichment_heatmap"
+  ),
+  width = 10,
+  height = 6
+)
+```
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    output_dir,
+    "sessionInfo_enrichment.txt"
+  )
+)
+
+sessionInfo()
+```
