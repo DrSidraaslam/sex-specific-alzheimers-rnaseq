@@ -1,0 +1,404 @@
+
+---
+title: "RNA-seq Sample and Gene Quality Control"
+output: html_document
+params:
+  count_file: "data/STAR_unstranded_counts_matrix.csv"
+  metadata_file: "data/scratch_metadata.csv"
+  annotation_file: "data/gencode_v49_annotation.rds"
+  output_dir: "results/QC"
+---
+
+## 1. Load required packages
+
+```{r setup, message=FALSE, warning=FALSE}
+library(edgeR)
+library(DESeq2)
+library(ggplot2)
+library(pheatmap)
+
+dir.create(params$output_dir,
+           recursive = TRUE,
+           showWarnings = FALSE)
+```
+
+## 2. Load raw counts and metadata
+
+```{r load-data}
+counts <- as.matrix(
+  read.csv(params$count_file,
+           row.names = 1,
+           check.names = FALSE)
+)
+
+meta <- read.csv(params$metadata_file,
+                 stringsAsFactors = FALSE)
+
+gene_annot <- readRDS(params$annotation_file)
+
+stopifnot(!anyDuplicated(meta$CaseID))
+stopifnot(!anyDuplicated(colnames(counts)))
+stopifnot(all(colnames(counts) %in% meta$CaseID))
+stopifnot(all(is.finite(counts)))
+stopifnot(all(counts >= 0))
+stopifnot(all(counts == floor(counts)))
+
+rownames(meta) <- meta$CaseID
+meta <- meta[colnames(counts), , drop = FALSE]
+
+stopifnot(identical(colnames(counts),
+                    rownames(meta)))
+
+dim(counts)
+table(meta$Diagnosis)
+```
+
+## 3. Gene annotation
+
+Ensembl gene identifiers are retained throughout
+the analysis to avoid ambiguity associated with
+duplicated gene symbols.
+
+```{r annotation}
+rownames(counts) <- sub("\\..*$", "",
+                       rownames(counts))
+
+gene_annot$ENSEMBL <- sub("\\..*$", "",
+                         gene_annot$ENSEMBL)
+
+stopifnot(!anyDuplicated(rownames(counts)))
+
+gene_info <- gene_annot[
+  match(rownames(counts), gene_annot$ENSEMBL),
+  , drop = FALSE
+]
+
+rownames(gene_info) <- rownames(counts)
+
+stopifnot(identical(rownames(counts),
+                    rownames(gene_info)))
+
+table(gene_info$GENETYPE, useNA = "ifany")
+```
+
+## 4. Mitochondrial read percentage
+
+Calculate mitochondrial read percentage before
+removing mitochondrial genes.
+
+```{r mitochondrial-qc}
+mt_genes <- which(
+  gene_info$CHR %in% c("chrM", "MT", "M")
+)
+
+stopifnot(length(mt_genes) > 0)
+stopifnot(all(colSums(counts) > 0))
+
+meta$percent_mt <-
+  100 * colSums(counts[mt_genes, , drop = FALSE]) /
+  colSums(counts)
+
+summary(meta$percent_mt)
+```
+
+## 5. Transcriptome-based sex verification
+
+Expression of XIST and Y-chromosome markers
+is used to assess concordance with recorded sex.
+
+```{r sex-verification}
+sex_markers <- c(
+  "XIST",
+  "RPS4Y1",
+  "KDM5D",
+  "DDX3Y",
+  "EIF1AY",
+  "UTY"
+)
+
+marker_idx <- which(
+  gene_info$SYMBOL %in% sex_markers
+)
+
+stopifnot(length(marker_idx) > 0)
+
+y <- DGEList(counts = counts)
+y <- calcNormFactors(y)
+
+logCPM <- cpm(y, log = TRUE, prior.count = 1)
+
+marker_expr <- logCPM[marker_idx, , drop = FALSE]
+
+rownames(marker_expr) <- make.unique(
+  gene_info$SYMBOL[marker_idx]
+)
+
+sex_annotation <- data.frame(
+  Sex = factor(meta$Gender,
+               levels = c(1, 2),
+               labels = c("Male", "Female"))
+)
+
+rownames(sex_annotation) <- rownames(meta)
+
+pheatmap(
+  marker_expr,
+  scale = "row",
+  annotation_col = sex_annotation,
+  show_colnames = FALSE,
+  main = "Transcriptome-based sex verification",
+  filename = file.path(
+    params$output_dir,
+    "sex_marker_heatmap.pdf"
+  ),
+  width = 12,
+  height = 5
+)
+```
+
+## 6. Remove sex-discordant samples
+
+```{r remove-sex-mismatches}
+sex_mismatch <- c(
+  "FAD_0552",
+  "MAD_1936"
+)
+
+keep_samples <- !colnames(counts) %in% sex_mismatch
+
+counts <- counts[, keep_samples, drop = FALSE]
+meta <- meta[colnames(counts), , drop = FALSE]
+
+dim(counts)
+```
+
+## 7. Principal component analysis
+
+TMM-normalized log2 CPM values are used
+for exploratory sample-level quality assessment.
+
+```{r pca-function}
+run_pca <- function(count_matrix, metadata) {
+
+  y <- DGEList(counts = count_matrix)
+
+  keep <- filterByExpr(
+    y,
+    group = metadata$dex
+  )
+
+  y <- y[keep, , keep.lib.sizes = FALSE]
+  y <- calcNormFactors(y)
+
+  logCPM <- cpm(y, log = TRUE)
+
+  variable_genes <- apply(logCPM, 1, sd) > 0
+
+  prcomp(
+    t(logCPM[variable_genes, , drop = FALSE]),
+    scale. = TRUE
+  )
+}
+
+plot_pca <- function(pca, metadata, plot_title) {
+
+  variance <- 100 * pca$sdev^2 /
+    sum(pca$sdev^2)
+
+  pca_data <- data.frame(
+    Sample = rownames(pca$x),
+    PC1 = pca$x[, 1],
+    PC2 = pca$x[, 2],
+    Diagnosis = metadata$Diagnosis
+  )
+
+  ggplot(pca_data,
+         aes(PC1, PC2, color = Diagnosis)) +
+    geom_point(size = 3) +
+    labs(
+      title = plot_title,
+      x = paste0("PC1 (",
+                 round(variance[1], 1), "%)"),
+      y = paste0("PC2 (",
+                 round(variance[2], 1), "%)")
+    ) +
+    theme_classic()
+}
+```
+
+## 8. PCA before technical outlier removal
+
+```{r pca-before}
+pca_before <- run_pca(counts, meta)
+
+p_before <- plot_pca(
+  pca_before,
+  meta,
+  "PCA before technical outlier removal"
+)
+
+print(p_before)
+
+ggsave(
+  file.path(params$output_dir, "PCA_before.pdf"),
+  p_before,
+  width = 8,
+  height = 6
+)
+
+pc_scores <- scale(
+  pca_before$x[, c("PC1", "PC2")]
+)
+
+pca_candidates <- rownames(pc_scores)[
+  apply(abs(pc_scores) > 3, 1, any)
+]
+
+pca_candidates
+```
+
+## 9. Remove confirmed technical outliers
+
+Samples were assessed using PCA and
+sequencing duplication metrics. The QC
+criteria were deviation greater than three
+standard deviations on PC1 or PC2, or
+duplication rate of at least 85%.
+
+```{r remove-outliers}
+qc_outliers <- c(
+  "MND_0621",
+  "FAD_0721",
+  "MND_0957"
+)
+
+keep_samples <- !colnames(counts) %in% qc_outliers
+
+counts <- counts[, keep_samples, drop = FALSE]
+meta <- meta[colnames(counts), , drop = FALSE]
+
+stopifnot(identical(colnames(counts),
+                    rownames(meta)))
+
+dim(counts)
+table(meta$Diagnosis)
+```
+
+## 10. PCA after outlier removal
+
+```{r pca-after}
+pca_after <- run_pca(counts, meta)
+
+p_after <- plot_pca(
+  pca_after,
+  meta,
+  "PCA after outlier removal"
+)
+
+print(p_after)
+
+ggsave(
+  file.path(params$output_dir, "PCA_after.pdf"),
+  p_after,
+  width = 8,
+  height = 6
+)
+```
+
+## 11. Remove mitochondrial and hemoglobin genes
+
+```{r remove-genes}
+hemoglobin_genes <- c(
+  "HBA1", "HBA2", "HBB", "HBD",
+  "HBG1", "HBG2", "HBM", "HBQ1"
+)
+
+keep_genes <-
+  !gene_info$CHR %in% c("chrM", "MT", "M") &
+  !gene_info$SYMBOL %in% hemoglobin_genes
+
+counts <- counts[keep_genes, , drop = FALSE]
+
+gene_info <- gene_info[
+  rownames(counts), , drop = FALSE
+]
+
+dim(counts)
+```
+
+## 12. Retain protein-coding genes
+
+```{r protein-coding}
+keep_genes <- which(
+  gene_info$GENETYPE == "protein_coding"
+)
+
+counts <- counts[keep_genes, , drop = FALSE]
+
+gene_info <- gene_info[
+  rownames(counts), , drop = FALSE
+]
+
+dim(counts)
+```
+
+## 13. Filter low-expression genes
+
+Retain genes with at least 10 raw counts
+in at least 26 samples.
+
+```{r expression-filtering}
+min_count <- 10
+min_samples <- 26
+
+keep_genes <- rowSums(
+  counts >= min_count
+) >= min_samples
+
+counts <- counts[keep_genes, , drop = FALSE]
+
+gene_info <- gene_info[
+  rownames(counts), , drop = FALSE
+]
+
+dim(counts)
+```
+
+## 14. Save processed data
+
+Sex chromosome genes are retained at this stage.
+Their exclusion, where applicable, is performed
+during sex-specific differential expression analysis.
+
+```{r save-results}
+stopifnot(identical(colnames(counts),
+                    rownames(meta)))
+
+stopifnot(identical(rownames(counts),
+                    rownames(gene_info)))
+
+clean_data <- list(
+  counts = counts,
+  meta = meta,
+  gene_info = gene_info
+)
+
+saveRDS(
+  clean_data,
+  file.path(
+    params$output_dir,
+    "RNAseq_cleaned_pipeline.rds"
+  )
+)
+
+cat("Final number of samples:", ncol(counts), "\n")
+cat("Final number of genes:", nrow(counts), "\n")
+
+table(meta$Diagnosis)
+```
+
+## 15. Session information
+
+```{r session-info}
+sessionInfo()
+```
