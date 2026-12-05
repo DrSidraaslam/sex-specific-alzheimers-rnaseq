@@ -1,0 +1,39 @@
+
+name: rnaseq_analysis
+
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+
+dependencies:
+  # R environment
+  - r-base=4.4.2
+  - r-rmarkdown
+  - r-knitr
+  - pandoc
+
+  # Gene annotation
+  - bioconductor-rtracklayer
+  - bioconductor-annotationdbi
+  - bioconductor-org.hs.eg.db
+
+  # Differential expression
+  - bioconductor-edger
+  - bioconductor-deseq2
+  - bioconductor-limma
+
+  # Functional enrichment
+  - bioconductor-reactomepa
+  - r-bc3net
+
+  # Network analysis
+  - r-megena
+  - r-wgcna
+  - r-igraph
+  - bioconductor-mergeomics=1.26.0
+
+  # Visualization
+  - r-ggplot2
+  - r-ggrepel
+  - r-pheatmap
