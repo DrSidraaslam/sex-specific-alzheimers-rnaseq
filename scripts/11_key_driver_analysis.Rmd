@@ -1,0 +1,604 @@
+---
+title: "Weighted Key Driver Analysis"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+---
+
+# Overview
+
+Weighted key driver analysis was performed to
+identify candidate regulators of ADD-associated
+co-expression changes using a frontal cortex-specific
+Bayesian regulatory network.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(Mergeomics)
+library(AnnotationDbi)
+library(org.Hs.eg.db)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+input_file <- file.path(
+  root, "results", "MEGENA",
+  "MEGENA_analysis_results.rds"
+)
+
+network_file <- file.path(
+  root, "references",
+  "frontal_cortex_bayesian_network.txt"
+)
+
+output_dir <- file.path(
+  root, "results", "key_driver_analysis"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+fdr_threshold <- 0.05
+
+set.seed(42)
+
+message(
+  "Mergeomics version: ",
+  packageVersion("Mergeomics")
+)
+
+if (packageVersion("Mergeomics") != "1.26.0") {
+  warning(
+    "Mergeomics version differs from manuscript."
+  )
+}
+```
+
+# Load MEGENA results
+
+```{r load-modules}
+megena <- readRDS(input_file)
+
+modules <- megena$modules
+
+candidate_modules <- megena$candidate_modules
+
+stopifnot(
+  length(modules) > 0L,
+  !is.null(names(modules))
+)
+
+message(
+  "Available MEGENA modules: ",
+  length(modules)
+)
+
+message(
+  "Candidate modules: ",
+  nrow(candidate_modules)
+)
+```
+
+# Select modules for key driver analysis
+
+Ten modules were selected from modules showing
+significant ADD-associated changes in females
+and significant differences between sexes
+within ADD.
+
+```{r select-modules}
+upregulated_modules <- c(
+  "c1_245",
+  "c1_2",
+  "c1_13",
+  "c1_215",
+  "c1_623"
+)
+
+downregulated_modules <- c(
+  "c1_191",
+  "c1_71",
+  "c1_711",
+  "c1_458",
+  "c1_47"
+)
+
+selected_modules <- c(
+  upregulated_modules,
+  downregulated_modules
+)
+
+missing_modules <- setdiff(
+  selected_modules,
+  names(modules)
+)
+
+if (length(missing_modules) > 0L) {
+  stop(
+    "Selected modules missing from MEGENA results: ",
+    paste(missing_modules, collapse = ", ")
+  )
+}
+
+if (!all(selected_modules %in%
+         candidate_modules$Module)) {
+  stop(
+    "Selected modules do not match candidate modules."
+  )
+}
+
+selected_module_summary <- data.frame(
+  Module = selected_modules,
+  Direction = c(
+    rep("Upregulated", 5),
+    rep("Downregulated", 5)
+  ),
+  Module_size = lengths(
+    modules[selected_modules]
+  )
+)
+
+write.csv(
+  selected_module_summary,
+  file.path(
+    output_dir,
+    "selected_KDA_modules.csv"
+  ),
+  row.names = FALSE
+)
+
+selected_module_summary
+```
+
+# Load frontal cortex Bayesian network
+
+```{r reference-network}
+network <- read.delim(
+  network_file,
+  header = TRUE,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+required_columns <- c(
+  "TAIL",
+  "HEAD",
+  "WEIGHT"
+)
+
+stopifnot(
+  all(required_columns %in%
+        colnames(network))
+)
+
+network <- network[
+  ,
+  required_columns
+]
+
+network$TAIL <- trimws(network$TAIL)
+network$HEAD <- trimws(network$HEAD)
+
+stopifnot(
+  !anyNA(network$TAIL),
+  !anyNA(network$HEAD),
+  all(nzchar(network$TAIL)),
+  all(nzchar(network$HEAD)),
+  is.numeric(network$WEIGHT),
+  all(is.finite(network$WEIGHT))
+)
+
+network_genes <- unique(
+  c(
+    network$TAIL,
+    network$HEAD
+  )
+)
+
+network_summary <- data.frame(
+  Interactions = nrow(network),
+  Genes = length(network_genes)
+)
+
+write.csv(
+  network_summary,
+  file.path(
+    output_dir,
+    "reference_network_summary.csv"
+  ),
+  row.names = FALSE
+)
+
+if (nrow(network) != 5661L ||
+    length(network_genes) != 4318L) {
+  warning(
+    "Reference network dimensions differ ",
+    "from manuscript."
+  )
+}
+
+network_summary
+```
+
+# Convert Ensembl identifiers to gene symbols
+
+```{r gene-mapping}
+module_membership <- do.call(
+  rbind,
+  lapply(
+    selected_modules,
+    function(module_id) {
+
+      data.frame(
+        MODULE = module_id,
+        ENSEMBL = unique(
+          as.character(
+            modules[[module_id]]
+          )
+        ),
+        stringsAsFactors = FALSE
+      )
+    }
+  )
+)
+
+module_membership$ENSEMBL <- sub(
+  "\\.[0-9]+$",
+  "",
+  module_membership$ENSEMBL
+)
+
+valid_ids <- intersect(
+  unique(module_membership$ENSEMBL),
+  AnnotationDbi::keys(
+    org.Hs.eg.db,
+    keytype = "ENSEMBL"
+  )
+)
+
+if (length(valid_ids) == 0L) {
+  stop("No valid Ensembl identifiers.")
+}
+
+symbol_mapping <- AnnotationDbi::mapIds(
+  org.Hs.eg.db,
+  keys = valid_ids,
+  column = "SYMBOL",
+  keytype = "ENSEMBL",
+  multiVals = "asNA"
+)
+
+module_membership$NODE <- unname(
+  symbol_mapping[
+    module_membership$ENSEMBL
+  ]
+)
+
+module_membership$In_reference_network <-
+  !is.na(module_membership$NODE) &
+  module_membership$NODE %in% network_genes
+
+write.csv(
+  module_membership,
+  file.path(
+    output_dir,
+    "module_gene_symbol_mapping.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+# Prepare Mergeomics module input
+
+```{r prepare-module-input}
+module_input <- unique(
+  module_membership[
+    module_membership$In_reference_network,
+    c("MODULE", "NODE")
+  ]
+)
+
+mapping_summary <- do.call(
+  rbind,
+  lapply(
+    selected_modules,
+    function(module_id) {
+
+      original <- module_membership[
+        module_membership$MODULE == module_id,
+        ,
+        drop = FALSE
+      ]
+
+      mapped <- module_input[
+        module_input$MODULE == module_id,
+        ,
+        drop = FALSE
+      ]
+
+      data.frame(
+        Module = module_id,
+        Original_genes = nrow(original),
+        Mapped_symbols = length(
+          unique(
+            na.omit(original$NODE)
+          )
+        ),
+        Network_genes = nrow(mapped),
+        Network_coverage = 100 *
+          sum(original$In_reference_network) /
+          nrow(original)
+      )
+    }
+  )
+)
+
+if (any(mapping_summary$Network_genes == 0L)) {
+  stop(
+    "One or more modules have no genes ",
+    "in the reference network."
+  )
+}
+
+write.csv(
+  mapping_summary,
+  file.path(
+    output_dir,
+    "module_network_coverage.csv"
+  ),
+  row.names = FALSE
+)
+
+module_file <- file.path(
+  output_dir,
+  "KDA_module_input.txt"
+)
+
+write.table(
+  module_input,
+  module_file,
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE,
+  col.names = TRUE
+)
+
+prepared_network_file <- file.path(
+  output_dir,
+  "KDA_network_input.txt"
+)
+
+write.table(
+  network,
+  prepared_network_file,
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE,
+  col.names = TRUE
+)
+
+mapping_summary
+```
+
+# Configure weighted key driver analysis
+
+```{r configure-kda}
+job.kda <- list()
+
+job.kda$label <- "ADD_sex_specific_modules"
+
+job.kda$folder <- output_dir
+
+job.kda$netfile <- prepared_network_file
+
+job.kda$modfile <- module_file
+
+job.kda$depth <- 2
+
+job.kda$edgefactor <- 0.5
+
+job.kda$direction <- 1
+
+job.kda$nperm <- 2000
+
+job.kda$seed <- 42
+
+job.kda <- Mergeomics::kda.configure(
+  job.kda
+)
+
+saveRDS(
+  job.kda,
+  file.path(
+    output_dir,
+    "KDA_configuration.rds"
+  )
+)
+```
+
+# Run weighted key driver analysis
+
+```{r run-kda}
+job.kda <- Mergeomics::kda.start(
+  job.kda
+)
+
+job.kda <- Mergeomics::kda.prepare(
+  job.kda
+)
+
+job.kda <- Mergeomics::kda.analyze(
+  job.kda
+)
+
+job.kda <- Mergeomics::kda.finish(
+  job.kda
+)
+
+saveRDS(
+  job.kda,
+  file.path(
+    output_dir,
+    "Mergeomics_KDA_results.rds"
+  )
+)
+```
+
+# Extract significant key drivers
+
+```{r significant-key-drivers}
+result_files <- list.files(
+  output_dir,
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+result_files <- result_files[
+  grepl(
+    "\\.(txt|tsv|csv)$",
+    result_files,
+    ignore.case = TRUE
+  )
+]
+
+significant_results <- list()
+
+for (filename in result_files) {
+
+  separator <- if (
+    grepl("\\.csv$", filename)
+  ) "," else "\t"
+
+  dat <- tryCatch(
+    read.table(
+      filename,
+      header = TRUE,
+      sep = separator,
+      stringsAsFactors = FALSE,
+      check.names = FALSE,
+      comment.char = "",
+      quote = ""
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(dat)) {
+    next
+  }
+
+  normalized_names <- toupper(
+    gsub(
+      "[^A-Za-z0-9]",
+      "",
+      colnames(dat)
+    )
+  )
+
+  fdr_column <- which(
+    normalized_names %in%
+      c("FDR", "PADJ", "ADJPVAL", "QVALUE")
+  )
+
+  if (length(fdr_column) != 1L) {
+    next
+  }
+
+  fdr_values <- suppressWarnings(
+    as.numeric(
+      dat[[fdr_column]]
+    )
+  )
+
+  significant <- dat[
+    is.finite(fdr_values) &
+      fdr_values < fdr_threshold,
+    ,
+    drop = FALSE
+  ]
+
+  if (nrow(significant) > 0L) {
+
+    significant_results[[filename]] <-
+      significant
+
+    write.csv(
+      significant,
+      file.path(
+        output_dir,
+        paste0(
+          "significant_",
+          length(significant_results),
+          "_key_drivers.csv"
+        )
+      ),
+      row.names = FALSE
+    )
+  }
+}
+
+saveRDS(
+  significant_results,
+  file.path(
+    output_dir,
+    "significant_KDA_results.rds"
+  )
+)
+
+if (length(significant_results) == 0L) {
+  message(
+    "No significant result tables extracted. ",
+    "Inspect native Mergeomics output files."
+  )
+}
+```
+
+# Export network visualization files
+
+```{r cytoscape-export}
+cytoscape_results <- tryCatch(
+  Mergeomics::kda2cytoscape(job.kda),
+  error = function(e) {
+
+    warning(
+      "Cytoscape export unavailable: ",
+      conditionMessage(e)
+    )
+
+    NULL
+  }
+)
+
+if (!is.null(cytoscape_results)) {
+
+  saveRDS(
+    cytoscape_results,
+    file.path(
+      output_dir,
+      "KDA_cytoscape_results.rds"
+    )
+  )
+}
+```
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    output_dir,
+    "sessionInfo_KDA.txt"
+  )
+)
+
+sessionInfo()
+```
