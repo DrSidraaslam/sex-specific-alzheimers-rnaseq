@@ -1,0 +1,333 @@
+
+---
+title: "Transcriptomic Sex Verification"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+---
+
+# Overview
+
+Biological sex was assessed using the expression of
+XIST and five Y chromosome-associated marker genes:
+RPS4Y1, EIF1AY, DDX3Y, KDM5D and UTY.
+
+Marker expression was compared with metadata-reported
+sex to identify potential sample discrepancies.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(edgeR)
+library(pheatmap)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+source(file.path(root, "scripts", "config.R"))
+
+count_file <- file.path(
+  root, "data", "STAR_unstranded_counts_matrix.rds"
+)
+
+metadata_file <- file.path(
+  root, "data", "scratch_metadata.csv"
+)
+
+annotation_file <- file.path(
+  root, "references", "gencode_v49_annotation.rds"
+)
+
+output_dir <- file.path(
+  root, "results", "sex_check"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+```
+
+# Load expression data and metadata
+
+```{r load-data}
+counts <- readRDS(count_file)
+
+metadata <- read.csv(
+  metadata_file,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+gene_info <- as.data.frame(readRDS(annotation_file))
+
+required_metadata <- c("CaseID", "Gender")
+required_annotation <- c("ENSEMBL", "SYMBOL")
+
+stopifnot(
+  all(required_metadata %in% colnames(metadata)),
+  all(required_annotation %in% colnames(gene_info)),
+  !anyDuplicated(metadata$CaseID),
+  !anyDuplicated(colnames(counts)),
+  !anyDuplicated(rownames(counts)),
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts))
+)
+
+if (!all(colnames(counts) %in% metadata$CaseID)) {
+  stop("Some expression samples are missing from metadata.")
+}
+
+# Match metadata to expression matrix
+metadata <- metadata[
+  match(colnames(counts), metadata$CaseID),
+  ,
+  drop = FALSE
+]
+
+rownames(metadata) <- metadata$CaseID
+
+stopifnot(
+  identical(colnames(counts), rownames(metadata))
+)
+
+# Metadata coding: 1 = Male, 2 = Female
+metadata$Sex <- factor(
+  as.character(metadata$Gender),
+  levels = c("1", "2"),
+  labels = c("Male", "Female")
+)
+
+if (anyNA(metadata$Sex)) {
+  stop("Missing or invalid metadata sex labels.")
+}
+
+table(metadata$Sex)
+```
+
+# Match gene annotation
+
+```{r gene-annotation}
+strip_version <- function(x) {
+  sub("\\.[0-9]+$", "", x)
+}
+
+expression_ids <- strip_version(rownames(counts))
+annotation_ids <- strip_version(gene_info$ENSEMBL)
+
+if (anyDuplicated(expression_ids)) {
+  stop("Duplicate Ensembl IDs after version removal.")
+}
+
+if (anyDuplicated(annotation_ids)) {
+  stop("Duplicate Ensembl IDs in gene annotation.")
+}
+
+gene_symbols <- gene_info$SYMBOL[
+  match(expression_ids, annotation_ids)
+]
+
+message(
+  "Annotated genes: ",
+  sum(!is.na(gene_symbols))
+)
+```
+
+# Normalize gene expression
+
+```{r normalization}
+# TMM normalization followed by log2 CPM transformation
+
+dge <- DGEList(counts = counts)
+
+dge <- calcNormFactors(
+  dge,
+  method = "TMM"
+)
+
+log_cpm <- cpm(
+  dge,
+  log = TRUE,
+  prior.count = 2
+)
+```
+
+# Extract sex-associated marker expression
+
+```{r sex-markers}
+sex_markers <- c(
+  "XIST",
+  "RPS4Y1",
+  "EIF1AY",
+  "DDX3Y",
+  "KDM5D",
+  "UTY"
+)
+
+marker_indices <- lapply(
+  sex_markers,
+  function(gene) which(gene_symbols == gene)
+)
+
+names(marker_indices) <- sex_markers
+
+marker_matches <- lengths(marker_indices)
+
+if (any(marker_matches != 1L)) {
+  stop(
+    "Missing or ambiguous marker annotation: ",
+    paste(
+      names(marker_matches)[marker_matches != 1L],
+      collapse = ", "
+    )
+  )
+}
+
+marker_rows <- unlist(
+  marker_indices,
+  use.names = FALSE
+)
+
+marker_expression <- log_cpm[
+  marker_rows,
+  ,
+  drop = FALSE
+]
+
+rownames(marker_expression) <- sex_markers
+
+# Export normalized marker expression
+write.csv(
+  marker_expression,
+  file.path(output_dir, "sex_marker_logCPM.csv")
+)
+```
+
+# Sex marker expression heatmap
+
+```{r sex-heatmap, fig.width=14, fig.height=5}
+annotation_col <- data.frame(
+  Sex = metadata$Sex,
+  row.names = metadata$CaseID
+)
+
+annotation_colors <- list(
+  Sex = sex_colors
+)
+
+if (any(apply(marker_expression, 1, sd) == 0)) {
+  stop("A sex marker has zero expression variance.")
+}
+
+heatmap <- pheatmap(
+  marker_expression,
+  scale = "row",
+  cluster_rows = FALSE,
+  cluster_cols = TRUE,
+  annotation_col = annotation_col,
+  annotation_colors = annotation_colors,
+  show_colnames = FALSE,
+  show_rownames = TRUE,
+  border_color = NA,
+  color = colorRampPalette(
+    c("#2166AC", "white", "#B2182B")
+  )(100),
+  main = "Sex-associated marker expression",
+  silent = TRUE
+)
+
+grid::grid.newpage()
+grid::grid.draw(heatmap$gtable)
+
+# PDF output
+pdf(
+  file.path(output_dir, "sex_marker_heatmap.pdf"),
+  width = 14,
+  height = 5
+)
+
+grid::grid.newpage()
+grid::grid.draw(heatmap$gtable)
+
+dev.off()
+
+# High-resolution PNG output
+png(
+  file.path(output_dir, "sex_marker_heatmap.png"),
+  width = 14,
+  height = 5,
+  units = "in",
+  res = 300
+)
+
+grid::grid.newpage()
+grid::grid.draw(heatmap$gtable)
+
+dev.off()
+```
+
+# Sample-level sex verification
+
+```{r sex-verification}
+sex_check <- data.frame(
+  CaseID = metadata$CaseID,
+  Reported_sex = metadata$Sex,
+  t(marker_expression),
+  check.names = FALSE,
+  row.names = NULL
+)
+
+# Summarize Y chromosome marker expression
+y_markers <- setdiff(sex_markers, "XIST")
+
+sex_check$Mean_Y_marker_logCPM <- colMeans(
+  marker_expression[y_markers, , drop = FALSE]
+)
+
+# Review XIST and Y marker expression alongside
+# metadata-reported sex.
+sex_check <- sex_check[
+  order(
+    sex_check$Reported_sex,
+    sex_check$Mean_Y_marker_logCPM
+  ),
+  ,
+  drop = FALSE
+]
+
+write.csv(
+  sex_check,
+  file.path(output_dir, "sex_verification.csv"),
+  row.names = FALSE
+)
+
+head(sex_check)
+```
+
+# Interpretation
+
+Metadata-reported sex is reviewed against XIST
+and Y chromosome-associated marker expression.
+
+Samples showing discordant expression patterns
+are recorded for subsequent cohort selection.
+
+No samples or genes are removed at this stage.
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(output_dir, "sessionInfo_sex_check.txt")
+)
+
+sessionInfo()
+```
