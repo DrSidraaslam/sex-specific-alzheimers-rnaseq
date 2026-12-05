@@ -1,4 +1,5 @@
 mkdir -p references
+
 cd references
 
 # Download human reference genome
