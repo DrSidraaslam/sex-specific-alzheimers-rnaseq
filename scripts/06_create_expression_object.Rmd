@@ -1,0 +1,608 @@
+
+---
+title: "Expression Data Preparation and Gene Filtering"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+---
+
+# Overview
+
+Samples were selected following sequencing quality
+assessment and transcriptomic sex verification.
+
+Mitochondrial and hemoglobin genes were removed,
+and differential expression analysis was restricted
+to expressed protein-coding genes.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(edgeR)
+library(ggplot2)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+source(file.path(root, "scripts", "config.R"))
+
+count_file <- file.path(
+  root, "data", "STAR_unstranded_counts_matrix.rds"
+)
+
+qc_file <- file.path(
+  root, "results", "quality_assessment",
+  "quality_assessment.rds"
+)
+
+annotation_file <- file.path(
+  root, "references", "gencode_v49_annotation.rds"
+)
+
+output_dir <- file.path(
+  root, "results", "expression_data"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+```
+
+# Load expression data and assessed metadata
+
+```{r load-data}
+counts <- readRDS(count_file)
+
+qc <- readRDS(qc_file)
+
+metadata <- qc$metadata
+
+annotation <- as.data.frame(
+  readRDS(annotation_file)
+)
+
+stopifnot(
+  identical(colnames(counts), metadata$CaseID),
+  !anyDuplicated(rownames(counts)),
+  !anyDuplicated(colnames(counts)),
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts))
+)
+
+initial_genes <- nrow(counts)
+initial_samples <- ncol(counts)
+
+dim(counts)
+```
+
+# Final sample selection
+
+Samples with discordant transcriptomic sex and
+samples meeting the combined duplication rate and
+PCA outlier criteria were excluded.
+
+```{r sample-selection}
+exclusion_file <- file.path(
+  root, "data", "sample_exclusions.csv"
+)
+
+if (!file.exists(exclusion_file)) {
+  stop("Missing sample exclusion file.")
+}
+
+excluded_samples <- read.csv(
+  exclusion_file,
+  stringsAsFactors = FALSE
+)
+
+stopifnot(
+  all(c("CaseID", "Reason") %in%
+        colnames(excluded_samples)),
+  !anyDuplicated(excluded_samples$CaseID)
+)
+
+if (!all(excluded_samples$CaseID %in%
+         colnames(counts))) {
+  stop("Excluded sample IDs not found in count matrix.")
+}
+
+keep_samples <- !colnames(counts) %in%
+  excluded_samples$CaseID
+
+counts <- counts[
+  ,
+  keep_samples,
+  drop = FALSE
+]
+
+metadata <- metadata[
+  keep_samples,
+  ,
+  drop = FALSE
+]
+
+rownames(metadata) <- metadata$CaseID
+
+stopifnot(
+  identical(colnames(counts), rownames(metadata))
+)
+
+write.csv(
+  excluded_samples,
+  file.path(output_dir, "excluded_samples.csv"),
+  row.names = FALSE
+)
+
+message("Initial samples: ", initial_samples)
+message("Excluded samples: ", nrow(excluded_samples))
+message("Retained samples: ", ncol(counts))
+```
+
+# Final cohort characteristics
+
+```{r cohort-summary}
+metadata$Diagnosis <- factor(
+  metadata$Diagnosis,
+  levels = c(
+    "ND_F", "AD_F",
+    "ND_M", "AD_M"
+  )
+)
+
+if (anyNA(metadata$Diagnosis)) {
+  stop("Invalid diagnostic group labels.")
+}
+
+cohort_summary <- as.data.frame(
+  table(metadata$Diagnosis)
+)
+
+colnames(cohort_summary) <- c(
+  "Diagnosis", "N"
+)
+
+write.csv(
+  cohort_summary,
+  file.path(output_dir, "final_cohort_summary.csv"),
+  row.names = FALSE
+)
+
+cohort_summary
+```
+
+# Gene annotation
+
+```{r gene-annotation}
+required_annotation <- c(
+  "ENSEMBL", "SYMBOL", "GENETYPE"
+)
+
+stopifnot(
+  all(required_annotation %in%
+        colnames(annotation))
+)
+
+# Standardize chromosome column name
+chromosome_columns <- intersect(
+  c("CHR", "CH", "chromosome"),
+  colnames(annotation)
+)
+
+if (length(chromosome_columns) == 0L) {
+  stop("Chromosome information missing from annotation.")
+}
+
+annotation$CHR <- as.character(
+  annotation[[chromosome_columns[1]]]
+)
+
+# Remove Ensembl version suffixes
+strip_version <- function(x) {
+  sub("\\.[0-9]+$", "", x)
+}
+
+rownames(counts) <- strip_version(
+  rownames(counts)
+)
+
+annotation$ENSEMBL <- strip_version(
+  annotation$ENSEMBL
+)
+
+if (anyDuplicated(rownames(counts))) {
+  stop("Duplicate expression gene identifiers.")
+}
+
+if (anyDuplicated(annotation$ENSEMBL)) {
+  stop("Duplicate Ensembl IDs in gene annotation.")
+}
+
+annotation_index <- match(
+  rownames(counts),
+  annotation$ENSEMBL
+)
+
+gene_info <- data.frame(
+  ENSEMBL = rownames(counts),
+  SYMBOL = annotation$SYMBOL[annotation_index],
+  GENETYPE = annotation$GENETYPE[annotation_index],
+  CHR = annotation$CHR[annotation_index],
+  stringsAsFactors = FALSE
+)
+
+rownames(gene_info) <- gene_info$ENSEMBL
+
+stopifnot(
+  identical(
+    rownames(counts),
+    rownames(gene_info)
+  )
+)
+
+message(
+  "Annotated genes: ",
+  sum(!is.na(annotation_index))
+)
+```
+
+# Mitochondrial expression assessment
+
+```{r mitochondrial-expression}
+chromosome <- sub(
+  "^chr",
+  "",
+  gene_info$CHR,
+  ignore.case = TRUE
+)
+
+mitochondrial <- !is.na(chromosome) &
+  chromosome %in% c("M", "MT")
+
+if (!any(mitochondrial)) {
+  stop("No mitochondrial genes identified.")
+}
+
+if (any(colSums(counts) == 0)) {
+  stop("Zero-count sample detected.")
+}
+
+metadata$percent_mt <- 100 *
+  colSums(
+    counts[mitochondrial, , drop = FALSE]
+  ) / colSums(counts)
+
+mitochondrial_summary <- data.frame(
+  CaseID = metadata$CaseID,
+  Group = metadata$Group,
+  percent_mt = metadata$percent_mt
+)
+
+write.csv(
+  mitochondrial_summary,
+  file.path(output_dir, "mitochondrial_percentage.csv"),
+  row.names = FALSE
+)
+
+summary(metadata$percent_mt)
+```
+
+# Preserve cohort-selected expression data
+
+The cohort-selected expression matrix is retained
+before differential expression-specific gene filtering
+to support downstream analyses with independent
+gene selection criteria.
+
+```{r save-unfiltered-object}
+rna_unfiltered <- list(
+  counts = counts,
+  meta = metadata,
+  gene_info = gene_info
+)
+
+saveRDS(
+  rna_unfiltered,
+  file.path(
+    output_dir,
+    "RNAseq_cohort_selected.rds"
+  )
+)
+```
+
+# Gene filtering
+
+## Remove mitochondrial and hemoglobin genes
+
+```{r remove-mito-hemoglobin}
+hemoglobin_genes <- c(
+  "HBA1", "HBA2", "HBB", "HBD",
+  "HBG1", "HBG2", "HBM", "HBQ1"
+)
+
+hemoglobin <- gene_info$SYMBOL %in%
+  hemoglobin_genes
+
+keep <- !(mitochondrial | hemoglobin)
+
+counts <- counts[
+  keep,
+  ,
+  drop = FALSE
+]
+
+gene_info <- gene_info[
+  keep,
+  ,
+  drop = FALSE
+]
+
+genes_after_mito_hb <- nrow(counts)
+
+message(
+  "Genes after mitochondrial and hemoglobin removal: ",
+  genes_after_mito_hb
+)
+```
+
+## Retain annotated protein-coding genes
+
+```{r protein-coding}
+keep <- !is.na(gene_info$GENETYPE) &
+  gene_info$GENETYPE == "protein_coding"
+
+counts <- counts[
+  keep,
+  ,
+  drop = FALSE
+]
+
+gene_info <- gene_info[
+  keep,
+  ,
+  drop = FALSE
+]
+
+genes_after_protein_coding <- nrow(counts)
+
+message(
+  "Protein-coding genes: ",
+  genes_after_protein_coding
+)
+```
+
+## Remove low-expression genes
+
+Genes were retained if they had at least 10 raw
+counts in at least 26 samples, corresponding to
+the smallest sex-by-diagnosis group.
+
+```{r expression-filter}
+minimum_count <- 10L
+
+minimum_samples <- min(
+  table(metadata$Diagnosis)
+)
+
+if (minimum_samples < 1L) {
+  stop("An expected diagnostic group is empty.")
+}
+
+keep <- rowSums(
+  counts >= minimum_count
+) >= minimum_samples
+
+counts <- counts[
+  keep,
+  ,
+  drop = FALSE
+]
+
+gene_info <- gene_info[
+  keep,
+  ,
+  drop = FALSE
+]
+
+message(
+  "Minimum samples required: ",
+  minimum_samples
+)
+
+message(
+  "Genes retained for differential expression: ",
+  nrow(counts)
+)
+```
+
+# Gene filtering summary
+
+```{r filtering-summary}
+filtering_summary <- data.frame(
+  Stage = c(
+    "Initial gene count matrix",
+    "Mitochondrial and hemoglobin removal",
+    "Protein-coding gene selection",
+    "Low-expression gene filtering"
+  ),
+  Genes = c(
+    initial_genes,
+    genes_after_mito_hb,
+    genes_after_protein_coding,
+    nrow(counts)
+  )
+)
+
+write.csv(
+  filtering_summary,
+  file.path(output_dir, "gene_filtering_summary.csv"),
+  row.names = FALSE
+)
+
+filtering_summary
+```
+
+# Final expression quality assessment
+
+```{r final-pca, fig.width=8, fig.height=6}
+dge <- DGEList(counts = counts)
+
+dge <- calcNormFactors(
+  dge,
+  method = "TMM"
+)
+
+log_cpm <- cpm(
+  dge,
+  log = TRUE
+)
+
+gene_sd <- apply(log_cpm, 1, sd)
+
+pca_input <- log_cpm[
+  is.finite(gene_sd) & gene_sd > 0,
+  ,
+  drop = FALSE
+]
+
+pca <- prcomp(
+  t(pca_input),
+  center = TRUE,
+  scale. = TRUE
+)
+
+variance_explained <- 100 *
+  pca$sdev^2 / sum(pca$sdev^2)
+
+pca_scores <- data.frame(
+  CaseID = rownames(pca$x),
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  Group = metadata$Group,
+  row.names = NULL
+)
+
+p_pca <- ggplot(
+  pca_scores,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = Group
+  )
+) +
+  geom_point(
+    size = 3,
+    alpha = 0.8
+  ) +
+  scale_color_manual(
+    values = group_colors
+  ) +
+  labs(
+    x = sprintf(
+      "PC1 (%.1f%%)",
+      variance_explained[1]
+    ),
+    y = sprintf(
+      "PC2 (%.1f%%)",
+      variance_explained[2]
+    ),
+    color = "Group"
+  ) +
+  theme_publication()
+
+p_pca
+
+save_plot(
+  p_pca,
+  file.path(output_dir, "PCA_final_cohort"),
+  width = 8,
+  height = 6
+)
+
+write.csv(
+  pca_scores,
+  file.path(output_dir, "PCA_final_scores.csv"),
+  row.names = FALSE
+)
+```
+
+# Validate final expression data
+
+```{r validation}
+stopifnot(
+  nrow(counts) > 0,
+  ncol(counts) > 0,
+  identical(
+    colnames(counts),
+    rownames(metadata)
+  ),
+  identical(
+    rownames(counts),
+    rownames(gene_info)
+  ),
+  !anyDuplicated(rownames(counts)),
+  !anyDuplicated(colnames(counts)),
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts)),
+  all(gene_info$GENETYPE == "protein_coding")
+)
+
+message("Final genes: ", nrow(counts))
+message("Final samples: ", ncol(counts))
+
+table(metadata$Diagnosis)
+```
+
+# Export final expression object
+
+```{r export}
+rna <- list(
+  counts = counts,
+  meta = metadata,
+  gene_info = gene_info
+)
+
+saveRDS(
+  rna,
+  file.path(
+    output_dir,
+    "RNAseq_cleaned_pipeline.rds"
+  )
+)
+
+write.csv(
+  counts,
+  file.path(output_dir, "filtered_gene_counts.csv")
+)
+
+write.csv(
+  metadata,
+  file.path(output_dir, "filtered_metadata.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  gene_info,
+  file.path(output_dir, "filtered_gene_annotation.csv"),
+  row.names = FALSE
+)
+```
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(output_dir, "sessionInfo_expression_data.txt")
+)
+
+sessionInfo()
+```
