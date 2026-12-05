@@ -1,111 +1,203 @@
 #!/bin/bash
-#SBATCH --job-name=RNAseq_preprocessing
+
+#SBATCH --job-name=read_preprocessing
 #SBATCH --time=10:00:00
-#SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=16G
 #SBATCH --output=preprocessing_%j.out
 #SBATCH --error=preprocessing_%j.err
 
-# Paired-end RNA-seq read preprocessing and quality assessment
-# fastp -> FastQC -> MultiQC
-
 set -euo pipefail
 
-# Software environment
+# ============================================================
+# Paired-end RNA-seq read preprocessing
+#
+# 1. Raw-read quality assessment (FastQC)
+# 2. Adapter trimming and quality filtering (fastp)
+# 3. Filtered-read quality assessment (FastQC)
+# 4. Consolidated quality reporting (MultiQC)
+# ============================================================
+
+# Load software
+
 module load fastp/0.23.2
 module load fastqc/0.11.7
 
+# Activate the MultiQC environment if required
+# module load mamba/latest
+# source activate multiqc
+
+# ============================================================
 # Input arguments
+# ============================================================
+
 if [[ $# -ne 2 ]]; then
-    echo "Usage: $0 <input_directory> <output_directory>"
+    echo "Usage: $0 <raw_fastq_dir> <filtered_fastq_dir>"
     exit 1
 fi
 
 INPUT_DIR="$1"
 OUTPUT_DIR="$2"
+
 THREADS="${SLURM_CPUS_PER_TASK:-8}"
 
-# Output directories
-FASTP_REPORTS="${OUTPUT_DIR}/reports/fastp"
-FASTQC_REPORTS="${OUTPUT_DIR}/reports/fastqc"
-MULTIQC_REPORTS="${OUTPUT_DIR}/reports/multiqc"
+if [[ ! -d "$INPUT_DIR" ]]; then
+    echo "ERROR: Input directory does not exist."
+    exit 1
+fi
 
-mkdir -p "$OUTPUT_DIR" \
-         "$FASTP_REPORTS" \
-         "$FASTQC_REPORTS" \
-         "$MULTIQC_REPORTS"
+# Verify software availability
 
-# Check software availability
-for tool in fastp fastqc multiqc; do
+for tool in fastqc fastp multiqc; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "Error: $tool is not available."
+        echo "ERROR: $tool is not available."
         exit 1
     fi
 done
 
-# Check input directory
-if [[ ! -d "$INPUT_DIR" ]]; then
-    echo "Error: Input directory does not exist."
-    exit 1
-fi
+# ============================================================
+# Output directories
+# ============================================================
 
+RAW_QC_DIR="${OUTPUT_DIR}/reports/fastqc_raw"
+FASTP_DIR="${OUTPUT_DIR}/reports/fastp"
+FILTERED_QC_DIR="${OUTPUT_DIR}/reports/fastqc_filtered"
+MULTIQC_DIR="${OUTPUT_DIR}/reports/multiqc"
+CHECKPOINT_DIR="${OUTPUT_DIR}/checkpoints"
+
+mkdir -p \
+    "$OUTPUT_DIR" \
+    "$RAW_QC_DIR" \
+    "$FASTP_DIR" \
+    "$FILTERED_QC_DIR" \
+    "$MULTIQC_DIR" \
+    "$CHECKPOINT_DIR"
+
+# ============================================================
+# Record software versions
+# ============================================================
+
+{
+    fastqc --version
+    fastp --version
+    multiqc --version
+} > "${OUTPUT_DIR}/reports/software_versions.txt" 2>&1
+
+# ============================================================
 # Identify paired-end FASTQ files
+# ============================================================
+
 shopt -s nullglob
 
-READ1_FILES=("$INPUT_DIR"/*_1.fq.gz)
+R1_FILES=("${INPUT_DIR}"/*_1.fq.gz)
 
-if [[ ${#READ1_FILES[@]} -eq 0 ]]; then
-    echo "Error: No input FASTQ files found."
+if [[ ${#R1_FILES[@]} -eq 0 ]]; then
+    echo "ERROR: No *_1.fq.gz files found."
     exit 1
 fi
 
-# Validate paired-end inputs
-for R1 in "${READ1_FILES[@]}"; do
+RAW_FILES=()
+FILTERED_FILES=()
+
+for R1 in "${R1_FILES[@]}"; do
 
     SAMPLE=$(basename "$R1" _1.fq.gz)
     R2="${INPUT_DIR}/${SAMPLE}_2.fq.gz"
 
     if [[ ! -s "$R1" || ! -s "$R2" ]]; then
-        echo "Error: Missing or empty FASTQ pair for $SAMPLE"
+        echo "ERROR: Missing or empty FASTQ pair: $SAMPLE"
         exit 1
     fi
 
+    RAW_FILES+=("$R1" "$R2")
+
 done
 
-# --------------------------------------------------
-# 1. Read preprocessing using fastp
-# --------------------------------------------------
+echo "Samples identified: ${#R1_FILES[@]}"
 
-echo "Starting fastp preprocessing"
+# ============================================================
+# FastQC function with restart support
+# ============================================================
 
-FILTERED_FILES=()
+run_fastqc() {
 
-for R1 in "${READ1_FILES[@]}"; do
+    local FASTQ="$1"
+    local QC_DIR="$2"
+
+    local BASENAME
+    BASENAME=$(basename "$FASTQ" .fq.gz)
+
+    local HTML="${QC_DIR}/${BASENAME}_fastqc.html"
+    local ZIP="${QC_DIR}/${BASENAME}_fastqc.zip"
+
+    if [[ -s "$HTML" && -s "$ZIP" &&
+          "$HTML" -nt "$FASTQ" &&
+          "$ZIP" -nt "$FASTQ" ]]; then
+
+        echo "FastQC already completed: $BASENAME"
+
+    else
+
+        echo "Running FastQC: $BASENAME"
+
+        fastqc \
+            --threads "$THREADS" \
+            --outdir "$QC_DIR" \
+            "$FASTQ"
+
+        if [[ ! -s "$HTML" || ! -s "$ZIP" ]]; then
+            echo "ERROR: FastQC output missing: $BASENAME"
+            exit 1
+        fi
+
+    fi
+}
+
+# ============================================================
+# STEP 1: Raw-read quality assessment
+# ============================================================
+
+echo "STEP 1: Running FastQC on raw reads"
+
+for FASTQ in "${RAW_FILES[@]}"; do
+
+    run_fastqc "$FASTQ" "$RAW_QC_DIR"
+
+done
+
+# ============================================================
+# STEP 2: Read preprocessing using fastp
+# ============================================================
+
+echo "STEP 2: Running fastp"
+
+for R1 in "${R1_FILES[@]}"; do
 
     SAMPLE=$(basename "$R1" _1.fq.gz)
+
     R2="${INPUT_DIR}/${SAMPLE}_2.fq.gz"
 
     OUT_R1="${OUTPUT_DIR}/${SAMPLE}_1_filter.fq.gz"
     OUT_R2="${OUTPUT_DIR}/${SAMPLE}_2_filter.fq.gz"
 
-    HTML_REPORT="${FASTP_REPORTS}/${SAMPLE}_fastp.html"
-    JSON_REPORT="${FASTP_REPORTS}/${SAMPLE}_fastp.json"
-    DONE_FILE="${FASTP_REPORTS}/${SAMPLE}.done"
+    HTML="${FASTP_DIR}/${SAMPLE}_fastp.html"
+    JSON="${FASTP_DIR}/${SAMPLE}_fastp.json"
 
-    if [[ -f "$DONE_FILE" && \
-          -s "$OUT_R1" && \
-          -s "$OUT_R2" && \
-          -s "$HTML_REPORT" && \
-          -s "$JSON_REPORT" ]]; then
+    CHECKPOINT="${CHECKPOINT_DIR}/${SAMPLE}.fastp.done"
 
-        echo "Skipping completed sample: $SAMPLE"
+    if [[ -s "$OUT_R1" && -s "$OUT_R2" &&
+          -s "$HTML" && -s "$JSON" &&
+          -f "$CHECKPOINT" &&
+          "$CHECKPOINT" -nt "$R1" &&
+          "$CHECKPOINT" -nt "$R2" ]]; then
+
+        echo "fastp already completed: $SAMPLE"
 
     else
 
         echo "Processing sample: $SAMPLE"
 
-        rm -f "$DONE_FILE"
+        rm -f "$CHECKPOINT"
 
         fastp \
             --in1 "$R1" \
@@ -114,10 +206,18 @@ for R1 in "${READ1_FILES[@]}"; do
             --out2 "$OUT_R2" \
             --correction \
             --thread "$THREADS" \
-            --html "$HTML_REPORT" \
-            --json "$JSON_REPORT"
+            --html "$HTML" \
+            --json "$JSON"
 
-        touch "$DONE_FILE"
+        if [[ ! -s "$OUT_R1" || ! -s "$OUT_R2" ||
+              ! -s "$HTML" || ! -s "$JSON" ]]; then
+
+            echo "ERROR: fastp output missing: $SAMPLE"
+            exit 1
+
+        fi
+
+        touch "$CHECKPOINT"
 
     fi
 
@@ -125,68 +225,60 @@ for R1 in "${READ1_FILES[@]}"; do
 
 done
 
-echo "fastp preprocessing completed"
+# ============================================================
+# STEP 3: Filtered-read quality assessment
+# ============================================================
 
-# --------------------------------------------------
-# 2. Quality assessment of filtered reads using FastQC
-# --------------------------------------------------
-
-echo "Starting FastQC assessment"
+echo "STEP 3: Running FastQC on filtered reads"
 
 for FASTQ in "${FILTERED_FILES[@]}"; do
 
-    SAMPLE=$(basename "$FASTQ" .fq.gz)
-
-    HTML_REPORT="${FASTQC_REPORTS}/${SAMPLE}_fastqc.html"
-    ZIP_REPORT="${FASTQC_REPORTS}/${SAMPLE}_fastqc.zip"
-    DONE_FILE="${FASTQC_REPORTS}/${SAMPLE}.done"
-
-    if [[ -f "$DONE_FILE" && \
-          -s "$HTML_REPORT" && \
-          -s "$ZIP_REPORT" && \
-          "$DONE_FILE" -nt "$FASTQ" ]]; then
-
-        echo "Skipping completed FastQC: $SAMPLE"
-
-    else
-
-        echo "Running FastQC: $SAMPLE"
-
-        rm -f "$DONE_FILE"
-
-        fastqc \
-            --threads "$THREADS" \
-            --outdir "$FASTQC_REPORTS" \
-            "$FASTQ"
-
-        touch "$DONE_FILE"
-
-    fi
+    run_fastqc "$FASTQ" "$FILTERED_QC_DIR"
 
 done
 
-echo "FastQC assessment completed"
+# ============================================================
+# STEP 4: MultiQC reporting
+# ============================================================
 
-# --------------------------------------------------
-# 3. Aggregate quality metrics using MultiQC
-# --------------------------------------------------
+echo "STEP 4: Generating MultiQC reports"
 
-echo "Generating MultiQC report"
+# Raw-read quality report
 
 multiqc \
-    "$FASTQC_REPORTS" \
+    "$RAW_QC_DIR" \
     --module fastqc \
-    --outdir "$MULTIQC_REPORTS" \
-    --filename preprocessing_multiqc_report.html \
+    --filename raw_fastqc_multiqc_report.html \
+    --outdir "${MULTIQC_DIR}/raw" \
     --force
 
-# Record software versions
-{
-    fastp --version
-    fastqc --version
-    multiqc --version
-} > "${OUTPUT_DIR}/reports/software_versions.txt" 2>&1
+# Filtered-read quality report
 
-echo "RNA-seq preprocessing completed successfully"
-echo "Samples processed: ${#READ1_FILES[@]}"
-echo "Output directory: $OUTPUT_DIR"
+multiqc \
+    "$FILTERED_QC_DIR" \
+    --module fastqc \
+    --filename filtered_fastqc_multiqc_report.html \
+    --outdir "${MULTIQC_DIR}/filtered" \
+    --force
+
+# Combined preprocessing report
+
+multiqc \
+    "$RAW_QC_DIR" \
+    "$FASTP_DIR" \
+    "$FILTERED_QC_DIR" \
+    --module fastqc \
+    --module fastp \
+    --filename preprocessing_multiqc_report.html \
+    --outdir "${MULTIQC_DIR}/combined" \
+    --force
+
+# ============================================================
+# Completion
+# ============================================================
+
+echo "Read preprocessing completed successfully."
+echo "Samples processed: ${#R1_FILES[@]}"
+echo "Filtered reads: $OUTPUT_DIR"
+echo "Quality reports: $MULTIQC_DIR"
+echo "Completion time: $(date)"
