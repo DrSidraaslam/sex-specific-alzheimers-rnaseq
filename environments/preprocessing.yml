@@ -11,3 +11,4 @@ dependencies:
   - star=2.7.11a
   - multiqc
   - r-base=4.4.2
+  
