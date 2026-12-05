@@ -1,0 +1,616 @@
+
+---
+title: "Metadata and Sequencing Quality Assessment"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+---
+
+# Overview
+
+Clinical characteristics, sequencing quality and
+sample-level expression variability were assessed
+before final cohort selection.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(edgeR)
+library(ggplot2)
+library(ggrepel)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+source(file.path(root, "scripts", "config.R"))
+
+count_file <- file.path(
+  root, "data", "STAR_unstranded_counts_matrix.rds"
+)
+
+metadata_file <- file.path(
+  root, "data", "scratch_metadata.csv"
+)
+
+output_dir <- file.path(
+  root, "results", "quality_assessment"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+```
+
+# Load expression data and metadata
+
+```{r load-data}
+counts <- readRDS(count_file)
+
+metadata <- read.csv(
+  metadata_file,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+
+required_columns <- c(
+  "CaseID", "Gender", "Diagnosis",
+  "age", "PMI", "RIN", "BrainWgt"
+)
+
+stopifnot(
+  all(required_columns %in% colnames(metadata)),
+  !anyDuplicated(metadata$CaseID),
+  !anyDuplicated(colnames(counts)),
+  !anyDuplicated(rownames(counts)),
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts))
+)
+
+if (!all(colnames(counts) %in% metadata$CaseID)) {
+  stop("Expression samples are missing from metadata.")
+}
+
+metadata <- metadata[
+  match(colnames(counts), metadata$CaseID),
+  ,
+  drop = FALSE
+]
+
+rownames(metadata) <- metadata$CaseID
+
+stopifnot(
+  identical(colnames(counts), rownames(metadata))
+)
+
+metadata$Sex <- factor(
+  as.character(metadata$Gender),
+  levels = c("1", "2"),
+  labels = c("Male", "Female")
+)
+
+metadata$Group <- factor(
+  metadata$Diagnosis,
+  levels = c("ND_F", "AD_F", "ND_M", "AD_M"),
+  labels = c("CU Female", "ADD Female",
+             "CU Male", "ADD Male")
+)
+
+metadata$Disease <- factor(
+  ifelse(
+    metadata$Diagnosis %in% c("AD_F", "AD_M"),
+    "ADD", "CU"
+  ),
+  levels = c("CU", "ADD")
+)
+
+if (anyNA(metadata$Sex) || anyNA(metadata$Group)) {
+  stop("Invalid sex or diagnostic group labels.")
+}
+
+message("Number of samples: ", nrow(metadata))
+message("Number of genes: ", nrow(counts))
+```
+
+# Cohort characteristics
+
+## Sample distribution
+
+```{r sample-distribution}
+cohort_summary <- as.data.frame(
+  table(
+    Sex = metadata$Sex,
+    Disease = metadata$Disease
+  )
+)
+
+colnames(cohort_summary)[3] <- "N"
+
+write.csv(
+  cohort_summary,
+  file.path(output_dir, "initial_cohort_summary.csv"),
+  row.names = FALSE
+)
+
+cohort_summary
+```
+
+```{r cohort-plot, fig.width=7, fig.height=5}
+p_cohort <- ggplot(
+  cohort_summary,
+  aes(x = Disease, y = N, fill = Sex)
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = N),
+    position = position_dodge(width = 0.8),
+    vjust = -0.4
+  ) +
+  scale_fill_manual(values = sex_colors) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    x = NULL,
+    y = "Number of samples",
+    fill = "Sex"
+  ) +
+  theme_publication()
+
+p_cohort
+
+save_plot(
+  p_cohort,
+  file.path(output_dir, "initial_cohort_distribution"),
+  width = 7,
+  height = 5
+)
+```
+
+## Continuous clinical variables
+
+```{r clinical-summary}
+clinical_variables <- c(
+  "age", "PMI", "RIN", "BrainWgt"
+)
+
+clinical_labels <- c(
+  age = "Age at death (years)",
+  PMI = "Post-mortem interval (hours)",
+  RIN = "RNA integrity number",
+  BrainWgt = "Brain weight (g)"
+)
+
+for (variable in clinical_variables) {
+  if (!is.numeric(metadata[[variable]])) {
+    stop("Non-numeric clinical variable: ", variable)
+  }
+}
+
+summarize_variable <- function(variable) {
+
+  do.call(
+    rbind,
+    lapply(levels(metadata$Group), function(group) {
+
+      x <- metadata[[variable]][
+        metadata$Group == group
+      ]
+
+      valid <- x[is.finite(x)]
+
+      data.frame(
+        Variable = variable,
+        Group = group,
+        N = length(valid),
+        Missing = sum(!is.finite(x)),
+        Mean = if (length(valid) > 0)
+          mean(valid) else NA_real_,
+        SD = if (length(valid) > 1)
+          sd(valid) else NA_real_,
+        Median = if (length(valid) > 0)
+          median(valid) else NA_real_,
+        IQR = if (length(valid) > 0)
+          IQR(valid) else NA_real_
+      )
+    })
+  )
+}
+
+clinical_summary <- do.call(
+  rbind,
+  lapply(
+    clinical_variables,
+    summarize_variable
+  )
+)
+
+write.csv(
+  clinical_summary,
+  file.path(output_dir, "clinical_summary.csv"),
+  row.names = FALSE
+)
+
+clinical_summary
+```
+
+## Clinical variable distributions
+
+```{r clinical-plots, fig.width=7, fig.height=5}
+for (variable in clinical_variables) {
+
+  p <- ggplot(
+    metadata,
+    aes(
+      x = Group,
+      y = .data[[variable]],
+      fill = Group
+    )
+  ) +
+    geom_violin(
+      trim = FALSE,
+      alpha = 0.4,
+      na.rm = TRUE
+    ) +
+    geom_boxplot(
+      width = 0.18,
+      outlier.shape = NA,
+      alpha = 0.7,
+      na.rm = TRUE
+    ) +
+    geom_jitter(
+      position = position_jitter(
+        width = 0.12,
+        seed = 42
+      ),
+      size = 1.5,
+      alpha = 0.7,
+      na.rm = TRUE
+    ) +
+    scale_fill_manual(values = group_colors) +
+    labs(
+      x = NULL,
+      y = clinical_labels[[variable]]
+    ) +
+    theme_publication() +
+    theme(
+      legend.position = "none",
+      axis.text.x = element_text(
+        angle = 30,
+        hjust = 1
+      )
+    )
+
+  print(p)
+
+  save_plot(
+    p,
+    file.path(
+      output_dir,
+      paste0("clinical_", variable)
+    ),
+    width = 7,
+    height = 5
+  )
+}
+```
+
+# Sequencing quality assessment
+
+Sequencing quality was reviewed using MultiQC reports
+generated from FastQC and STAR outputs.
+
+The following criteria were used:
+
+- Total sequencing reads of at least 20 million.
+- Uniquely mapped reads of at least 80%.
+- Technical outliers defined by a duplication rate
+  of at least 85% together with a PC1 or PC2 score
+  exceeding three standard deviations from the
+  cohort mean.
+
+Sequencing quality metrics were reviewed manually
+using the corresponding MultiQC reports.
+
+```{r quality-criteria}
+qc_criteria <- data.frame(
+  Metric = c(
+    "Total reads",
+    "Uniquely mapped reads",
+    "Duplication rate",
+    "PC1 or PC2 deviation"
+  ),
+  Threshold = c(
+    "20 million",
+    "80%",
+    "85%",
+    "3 SD"
+  ),
+  Rule = c(
+    "Exclude if below threshold",
+    "Exclude if below threshold",
+    "Evaluate jointly with PCA",
+    "Evaluate jointly with duplication rate"
+  )
+)
+
+write.csv(
+  qc_criteria,
+  file.path(output_dir, "QC_criteria.csv"),
+  row.names = FALSE
+)
+
+qc_criteria
+```
+
+# Gene count distribution
+
+```{r library-size}
+library_summary <- data.frame(
+  CaseID = colnames(counts),
+  Assigned_gene_counts = colSums(counts),
+  Detected_genes = colSums(counts > 0),
+  Group = metadata$Group
+)
+
+write.csv(
+  library_summary,
+  file.path(output_dir, "library_size_summary.csv"),
+  row.names = FALSE
+)
+
+p_library <- ggplot(
+  library_summary,
+  aes(
+    x = Group,
+    y = Assigned_gene_counts / 1e6,
+    fill = Group
+  )
+) +
+  geom_boxplot(
+    outlier.shape = NA,
+    alpha = 0.6
+  ) +
+  geom_jitter(
+    position = position_jitter(
+      width = 0.15,
+      seed = 42
+    ),
+    size = 1.5,
+    alpha = 0.7
+  ) +
+  scale_fill_manual(values = group_colors) +
+  labs(
+    x = NULL,
+    y = "Assigned gene counts (millions)"
+  ) +
+  theme_publication() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1
+    )
+  )
+
+p_library
+
+save_plot(
+  p_library,
+  file.path(output_dir, "assigned_gene_counts"),
+  width = 7,
+  height = 5
+)
+```
+
+Assigned gene counts represent reads quantified at
+the gene level and are distinct from total sequencing
+reads reported by STAR.
+
+# Principal component analysis
+
+## Expression normalization
+
+```{r pca-normalization}
+dge <- DGEList(counts = counts)
+
+keep <- filterByExpr(
+  dge,
+  group = metadata$Disease
+)
+
+dge <- dge[
+  keep,
+  ,
+  keep.lib.sizes = FALSE
+]
+
+dge <- calcNormFactors(
+  dge,
+  method = "TMM"
+)
+
+log_cpm <- cpm(
+  dge,
+  log = TRUE
+)
+
+# Remove invariant genes before scaled PCA
+gene_sd <- apply(log_cpm, 1, sd)
+
+log_cpm <- log_cpm[
+  is.finite(gene_sd) & gene_sd > 0,
+  ,
+  drop = FALSE
+]
+
+if (nrow(log_cpm) < 2L ||
+    ncol(log_cpm) < 3L) {
+  stop("Insufficient expression data for PCA.")
+}
+
+message(
+  "Genes retained for PCA: ",
+  nrow(log_cpm)
+)
+```
+
+## PCA and outlier assessment
+
+```{r pca}
+pca <- prcomp(
+  t(log_cpm),
+  center = TRUE,
+  scale. = TRUE
+)
+
+variance_explained <- 100 *
+  pca$sdev^2 / sum(pca$sdev^2)
+
+pca_scores <- data.frame(
+  CaseID = rownames(pca$x),
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  Sex = metadata$Sex,
+  Disease = metadata$Disease,
+  Group = metadata$Group,
+  row.names = NULL
+)
+
+pca_scores$PC1_z <- as.numeric(
+  scale(pca_scores$PC1)
+)
+
+pca_scores$PC2_z <- as.numeric(
+  scale(pca_scores$PC2)
+)
+
+pca_scores$PCA_outlier <- (
+  abs(pca_scores$PC1_z) > 3 |
+  abs(pca_scores$PC2_z) > 3
+)
+
+write.csv(
+  pca_scores,
+  file.path(output_dir, "PCA_scores.csv"),
+  row.names = FALSE
+)
+
+pca_candidates <- pca_scores[
+  pca_scores$PCA_outlier,
+  ,
+  drop = FALSE
+]
+
+write.csv(
+  pca_candidates,
+  file.path(output_dir, "PCA_outlier_candidates.csv"),
+  row.names = FALSE
+)
+
+pca_candidates
+```
+
+## PCA visualization
+
+```{r pca-plot, fig.width=8, fig.height=6}
+p_pca <- ggplot(
+  pca_scores,
+  aes(
+    x = PC1,
+    y = PC2,
+    color = Group
+  )
+) +
+  geom_point(
+    size = 3,
+    alpha = 0.8
+  ) +
+  geom_text_repel(
+    data = pca_candidates,
+    aes(label = CaseID),
+    size = 3,
+    seed = 42,
+    show.legend = FALSE
+  ) +
+  scale_color_manual(values = group_colors) +
+  labs(
+    x = sprintf(
+      "PC1 (%.1f%%)",
+      variance_explained[1]
+    ),
+    y = sprintf(
+      "PC2 (%.1f%%)",
+      variance_explained[2]
+    ),
+    color = "Group"
+  ) +
+  theme_publication()
+
+p_pca
+
+save_plot(
+  p_pca,
+  file.path(output_dir, "PCA_initial_cohort"),
+  width = 8,
+  height = 6
+)
+```
+
+# Technical outlier review
+
+Samples exceeding three standard deviations on PC1
+or PC2 were reviewed alongside duplication rates
+obtained from MultiQC.
+
+A PCA outlier alone was not sufficient for technical
+outlier exclusion. Both PCA and duplication criteria
+were required.
+
+Final sample exclusion decisions are applied in
+06_create_expression_object.Rmd.
+
+# Export quality assessment object
+
+```{r export}
+qc_object <- list(
+  metadata = metadata,
+  pca = pca,
+  pca_scores = pca_scores,
+  pca_candidates = pca_candidates,
+  library_summary = library_summary,
+  clinical_summary = clinical_summary
+)
+
+saveRDS(
+  qc_object,
+  file.path(output_dir, "quality_assessment.rds")
+)
+
+write.csv(
+  metadata,
+  file.path(output_dir, "assessed_metadata.csv"),
+  row.names = FALSE
+)
+```
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(output_dir, "sessionInfo_QC.txt")
+)
+
+sessionInfo()
+```
