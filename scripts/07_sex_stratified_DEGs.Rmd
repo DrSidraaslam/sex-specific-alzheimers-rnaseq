@@ -1,0 +1,721 @@
+---
+title: "Sex-stratified Differential Gene Expression Analysis"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+---
+
+# Overview
+
+Differential gene expression was assessed using DESeq2
+across diagnosis-specific and sex-specific comparisons.
+
+All models were adjusted for age at death,
+post-mortem interval and RNA integrity number.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(DESeq2)
+library(ggplot2)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+source(file.path(root, "scripts", "config.R"))
+
+input_file <- file.path(
+  root, "results", "expression_data",
+  "RNAseq_cleaned_pipeline.rds"
+)
+
+output_dir <- file.path(
+  root, "results", "DESeq2"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+fdr_threshold <- 0.05
+```
+
+# Load expression data
+
+```{r load-data}
+rna <- readRDS(input_file)
+
+counts <- rna$counts
+metadata <- rna$meta
+gene_info <- rna$gene_info
+
+stopifnot(
+  identical(
+    colnames(counts),
+    rownames(metadata)
+  ),
+  identical(
+    rownames(counts),
+    rownames(gene_info)
+  ),
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts))
+)
+
+metadata$Diagnosis <- factor(
+  metadata$Diagnosis,
+  levels = c(
+    "ND_F", "AD_F",
+    "ND_M", "AD_M"
+  )
+)
+
+if (anyNA(metadata$Diagnosis)) {
+  stop("Invalid diagnostic group labels.")
+}
+
+dim(counts)
+table(metadata$Diagnosis)
+```
+
+# Covariate preparation
+
+```{r covariates}
+covariates <- c("age", "PMI", "RIN")
+
+stopifnot(
+  all(covariates %in% colnames(metadata))
+)
+
+for (variable in covariates) {
+
+  x <- metadata[[variable]]
+
+  if (!is.numeric(x) ||
+      any(!is.finite(x)) ||
+      sd(x) == 0) {
+    stop(
+      "Missing or invalid covariate: ",
+      variable
+    )
+  }
+
+  metadata[[paste0(variable, "_z")]] <-
+    as.numeric(scale(x))
+}
+```
+
+# Differential expression function
+
+```{r deseq-function}
+run_deseq <- function(
+    group1,
+    group2,
+    contrast_name,
+    sex_comparison = FALSE) {
+
+  message("Running: ", contrast_name)
+
+  contrast_dir <- file.path(
+    output_dir,
+    contrast_name
+  )
+
+  dir.create(
+    contrast_dir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  # Select samples for the comparison
+  selected <- metadata$Diagnosis %in%
+    c(group1, group2)
+
+  sub_metadata <- metadata[
+    selected,
+    ,
+    drop = FALSE
+  ]
+
+  sub_counts <- counts[
+    ,
+    selected,
+    drop = FALSE
+  ]
+
+  sub_metadata$Diagnosis <- relevel(
+    droplevels(sub_metadata$Diagnosis),
+    ref = group2
+  )
+
+  # Exclude sex chromosomes for sex comparisons
+  if (sex_comparison) {
+
+    chromosome <- sub(
+      "^chr",
+      "",
+      gene_info$CHR,
+      ignore.case = TRUE
+    )
+
+    keep <- !(chromosome %in% c("X", "Y"))
+
+    sub_counts <- sub_counts[
+      keep,
+      ,
+      drop = FALSE
+    ]
+  }
+
+  stopifnot(
+    identical(
+      colnames(sub_counts),
+      rownames(sub_metadata)
+    )
+  )
+
+  design_formula <-
+    ~ age_z + PMI_z + RIN_z + Diagnosis
+
+  design_matrix <- model.matrix(
+    design_formula,
+    data = sub_metadata
+  )
+
+  if (qr(design_matrix)$rank <
+      ncol(design_matrix)) {
+    stop(
+      "Design matrix is not full rank: ",
+      contrast_name
+    )
+  }
+
+  # Construct DESeq2 object
+  dds <- DESeqDataSetFromMatrix(
+    countData = sub_counts,
+    colData = sub_metadata,
+    design = design_formula
+  )
+
+  # Fit negative binomial models
+  dds <- DESeq(
+    dds,
+    test = "Wald"
+  )
+
+  # Extract differential expression results
+  res <- results(
+    dds,
+    contrast = c(
+      "Diagnosis",
+      group1,
+      group2
+    ),
+    alpha = fdr_threshold,
+    pAdjustMethod = "BH"
+  )
+
+  res_df <- as.data.frame(res)
+
+  res_df$ENSEMBL <- rownames(res_df)
+
+  annotation <- gene_info[
+    match(
+      res_df$ENSEMBL,
+      gene_info$ENSEMBL
+    ),
+    ,
+    drop = FALSE
+  ]
+
+  res_df$SYMBOL <- annotation$SYMBOL
+  res_df$GENETYPE <- annotation$GENETYPE
+  res_df$CHR <- annotation$CHR
+
+  significant <- !is.na(res_df$padj) &
+    res_df$padj < fdr_threshold
+
+  res_df$Status <- "Not significant"
+
+  res_df$Status[
+    significant &
+      res_df$log2FoldChange > 0
+  ] <- "Upregulated"
+
+  res_df$Status[
+    significant &
+      res_df$log2FoldChange < 0
+  ] <- "Downregulated"
+
+  res_df <- res_df[
+    order(res_df$padj),
+    ,
+    drop = FALSE
+  ]
+
+  deg <- res_df[
+    !is.na(res_df$padj) &
+      res_df$padj < fdr_threshold,
+    ,
+    drop = FALSE
+  ]
+
+  upregulated <- deg[
+    deg$log2FoldChange > 0,
+    ,
+    drop = FALSE
+  ]
+
+  downregulated <- deg[
+    deg$log2FoldChange < 0,
+    ,
+    drop = FALSE
+  ]
+
+  # Export results
+  write.csv(
+    res_df,
+    file.path(
+      contrast_dir,
+      paste0(contrast_name, "_all_genes.csv")
+    ),
+    row.names = FALSE
+  )
+
+  write.csv(
+    deg,
+    file.path(
+      contrast_dir,
+      paste0(contrast_name, "_DEGs.csv")
+    ),
+    row.names = FALSE
+  )
+
+  write.csv(
+    upregulated,
+    file.path(
+      contrast_dir,
+      paste0(contrast_name, "_upregulated.csv")
+    ),
+    row.names = FALSE
+  )
+
+  write.csv(
+    downregulated,
+    file.path(
+      contrast_dir,
+      paste0(contrast_name, "_downregulated.csv")
+    ),
+    row.names = FALSE
+  )
+
+  write.csv(
+    DESeq2::counts(dds, normalized = TRUE),
+    file.path(
+      contrast_dir,
+      paste0(contrast_name, "_normalized_counts.csv")
+    )
+  )
+
+  saveRDS(
+    dds,
+    file.path(
+      contrast_dir,
+      paste0(contrast_name, "_dds.rds")
+    )
+  )
+
+  summary_df <- data.frame(
+    Contrast = contrast_name,
+    Numerator = group1,
+    Reference = group2,
+    Samples = ncol(sub_counts),
+    Genes_in_model = nrow(sub_counts),
+    Genes_with_pvalue = sum(!is.na(res_df$pvalue)),
+    Genes_with_padj = sum(!is.na(res_df$padj)),
+    Significant = nrow(deg),
+    Upregulated = nrow(upregulated),
+    Downregulated = nrow(downregulated)
+  )
+
+  list(
+    results = res_df,
+    DEGs = deg,
+    upregulated = upregulated,
+    downregulated = downregulated,
+    summary = summary_df
+  )
+}
+```
+
+# Diagnosis-specific differential expression
+
+## ADD versus CU in females
+
+```{r female-disease}
+AD_F_vs_ND_F <- run_deseq(
+  group1 = "AD_F",
+  group2 = "ND_F",
+  contrast_name = "AD_F_vs_ND_F"
+)
+```
+
+## ADD versus CU in males
+
+```{r male-disease}
+AD_M_vs_ND_M <- run_deseq(
+  group1 = "AD_M",
+  group2 = "ND_M",
+  contrast_name = "AD_M_vs_ND_M"
+)
+```
+
+# Sex-specific differential expression
+
+## Females versus males within ADD
+
+```{r add-sex}
+AD_F_vs_AD_M <- run_deseq(
+  group1 = "AD_F",
+  group2 = "AD_M",
+  contrast_name = "AD_F_vs_AD_M",
+  sex_comparison = TRUE
+)
+```
+
+## Females versus males within CU
+
+```{r cu-sex}
+ND_F_vs_ND_M <- run_deseq(
+  group1 = "ND_F",
+  group2 = "ND_M",
+  contrast_name = "ND_F_vs_ND_M",
+  sex_comparison = TRUE
+)
+```
+
+# Differential expression summary
+
+```{r deg-summary}
+all_results <- list(
+  AD_F_vs_ND_F = AD_F_vs_ND_F,
+  AD_M_vs_ND_M = AD_M_vs_ND_M,
+  AD_F_vs_AD_M = AD_F_vs_AD_M,
+  ND_F_vs_ND_M = ND_F_vs_ND_M
+)
+
+deg_summary <- do.call(
+  rbind,
+  lapply(
+    all_results,
+    function(x) x$summary
+  )
+)
+
+rownames(deg_summary) <- NULL
+
+write.csv(
+  deg_summary,
+  file.path(output_dir, "DEG_summary.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  all_results,
+  file.path(
+    output_dir,
+    "all_DESeq2_results.rds"
+  )
+)
+
+deg_summary
+```
+
+# Differential expression visualization
+
+## Volcano plots
+
+```{r volcano-plots, fig.width=7, fig.height=6}
+deg_colors <- c(
+  "Upregulated" = "#B2182B",
+  "Downregulated" = "#2166AC",
+  "Not significant" = "grey75"
+)
+
+for (contrast in names(all_results)) {
+
+  plot_data <- all_results[[contrast]]$results
+
+  plot_data <- plot_data[
+    is.finite(plot_data$log2FoldChange) &
+      is.finite(plot_data$padj),
+    ,
+    drop = FALSE
+  ]
+
+  plot_data$neg_log10_padj <- -log10(
+    pmax(
+      plot_data$padj,
+      .Machine$double.xmin
+    )
+  )
+
+  p <- ggplot(
+    plot_data,
+    aes(
+      x = log2FoldChange,
+      y = neg_log10_padj,
+      color = Status
+    )
+  ) +
+    geom_point(
+      size = 1.2,
+      alpha = 0.7
+    ) +
+    geom_hline(
+      yintercept = -log10(fdr_threshold),
+      linetype = "dashed"
+    ) +
+    geom_vline(
+      xintercept = 0,
+      linetype = "dotted"
+    ) +
+    scale_color_manual(values = deg_colors) +
+    labs(
+      title = gsub("_", " ", contrast),
+      x = expression(log[2]~fold~change),
+      y = expression(-log[10]~adjusted~italic(p)),
+      color = NULL
+    ) +
+    theme_publication()
+
+  print(p)
+
+  save_plot(
+    p,
+    file.path(
+      output_dir,
+      contrast,
+      paste0(contrast, "_volcano")
+    ),
+    width = 7,
+    height = 6
+  )
+}
+```
+
+## DEG counts
+
+```{r deg-count-plot, fig.width=8, fig.height=5}
+deg_plot_data <- rbind(
+  data.frame(
+    Contrast = deg_summary$Contrast,
+    Direction = "Upregulated",
+    N = deg_summary$Upregulated
+  ),
+  data.frame(
+    Contrast = deg_summary$Contrast,
+    Direction = "Downregulated",
+    N = deg_summary$Downregulated
+  )
+)
+
+deg_plot_data$Contrast <- factor(
+  deg_plot_data$Contrast,
+  levels = names(all_results)
+)
+
+p_deg <- ggplot(
+  deg_plot_data,
+  aes(
+    x = Contrast,
+    y = N,
+    fill = Direction
+  )
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  scale_fill_manual(values = deg_colors) +
+  labs(
+    x = NULL,
+    y = "Number of DEGs",
+    fill = NULL
+  ) +
+  theme_publication() +
+  theme(
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1
+    )
+  )
+
+p_deg
+
+save_plot(
+  p_deg,
+  file.path(output_dir, "DEG_counts"),
+  width = 8,
+  height = 5
+)
+```
+
+# Prepare inputs for functional enrichment
+
+## Wald statistic rankings
+
+```{r gsea-rankings}
+gsea_rankings <- lapply(
+  all_results,
+  function(x) {
+
+    res <- x$results
+
+    keep <- is.finite(res$stat)
+
+    ranked_genes <- res$stat[keep]
+
+    names(ranked_genes) <-
+      res$ENSEMBL[keep]
+
+    sort(
+      ranked_genes,
+      decreasing = TRUE
+    )
+  }
+)
+
+saveRDS(
+  gsea_rankings,
+  file.path(
+    output_dir,
+    "GSEA_Wald_statistic_rankings.rds"
+  )
+)
+
+for (contrast in names(gsea_rankings)) {
+
+  ranking <- gsea_rankings[[contrast]]
+
+  write.csv(
+    data.frame(
+      ENSEMBL = names(ranking),
+      Wald_statistic = unname(ranking)
+    ),
+    file.path(
+      output_dir,
+      contrast,
+      paste0(contrast, "_GSEA_ranking.csv")
+    ),
+    row.names = FALSE
+  )
+}
+```
+
+## Cell-type enrichment inputs
+
+```{r cell-enrichment-input}
+cell_enrichment_input <- lapply(
+  all_results,
+  function(x) {
+
+    symbols <- x$DEGs$SYMBOL
+
+    unique(
+      symbols[
+        !is.na(symbols) &
+          nzchar(symbols)
+      ]
+    )
+  }
+)
+
+saveRDS(
+  cell_enrichment_input,
+  file.path(
+    output_dir,
+    "cell_enrichment_DEG_lists.rds"
+  )
+)
+```
+
+# Prepare fold-change magnitude analysis
+
+```{r magnitude-input}
+female_results <- all_results[
+  ["AD_F_vs_ND_F"]
+]$results
+
+male_results <- all_results[
+  ["AD_M_vs_ND_M"]
+]$results
+
+female_fc <- female_results[
+  ,
+  c("ENSEMBL", "SYMBOL", "log2FoldChange")
+]
+
+male_fc <- male_results[
+  ,
+  c("ENSEMBL", "log2FoldChange")
+]
+
+colnames(female_fc)[3] <- "log2FC_Female"
+colnames(male_fc)[2] <- "log2FC_Male"
+
+magnitude_data <- merge(
+  female_fc,
+  male_fc,
+  by = "ENSEMBL"
+)
+
+magnitude_data <- magnitude_data[
+  is.finite(magnitude_data$log2FC_Female) &
+    is.finite(magnitude_data$log2FC_Male),
+  ,
+  drop = FALSE
+]
+
+magnitude_data$abs_log2FC_Female <-
+  abs(magnitude_data$log2FC_Female)
+
+magnitude_data$abs_log2FC_Male <-
+  abs(magnitude_data$log2FC_Male)
+
+write.csv(
+  magnitude_data,
+  file.path(
+    output_dir,
+    "sex_specific_disease_fold_changes.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  magnitude_data,
+  file.path(
+    output_dir,
+    "magnitude_analysis_input.rds"
+  )
+)
+```
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(output_dir, "sessionInfo_DESeq2.txt")
+)
+
+sessionInfo()
+```
