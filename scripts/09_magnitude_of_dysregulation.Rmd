@@ -1,0 +1,403 @@
+---
+title: "Magnitude of Sex-specific Transcriptional Dysregulation"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+---
+
+# Overview
+
+The magnitude of ADD-associated transcriptional
+alterations was evaluated using absolute log2
+fold changes for synaptic and mitochondrial genes.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(ggplot2)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+source(file.path(root, "scripts", "config.R"))
+
+input_file <- file.path(
+  root, "results", "DESeq2",
+  "magnitude_analysis_input.rds"
+)
+
+output_dir <- file.path(
+  root, "results", "magnitude_analysis"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+set.seed(42)
+```
+
+# Load differential expression results
+
+```{r load-data}
+fc_data <- readRDS(input_file)
+
+stopifnot(
+  all(c(
+    "ENSEMBL",
+    "SYMBOL",
+    "log2FC_Female",
+    "log2FC_Male"
+  ) %in% colnames(fc_data)),
+  !anyDuplicated(fc_data$ENSEMBL)
+)
+
+fc_data <- fc_data[
+  is.finite(fc_data$log2FC_Female) &
+    is.finite(fc_data$log2FC_Male),
+  ,
+  drop = FALSE
+]
+
+fc_data$abs_log2FC_Female <-
+  abs(fc_data$log2FC_Female)
+
+fc_data$abs_log2FC_Male <-
+  abs(fc_data$log2FC_Male)
+```
+
+# Load curated gene sets
+
+```{r gene-sets}
+read_gene_set <- function(filename) {
+
+  genes <- readLines(
+    file.path(root, "references", filename),
+    warn = FALSE
+  )
+
+  genes <- trimws(genes)
+
+  unique(genes[nzchar(genes)])
+}
+
+gene_sets <- list(
+  SynGO = read_gene_set("SynGO_genes.txt"),
+  MitoCarta = read_gene_set("MitoCarta_genes.txt")
+)
+
+matched_gene_sets <- lapply(
+  gene_sets,
+  function(genes) {
+
+    fc_data[
+      fc_data$SYMBOL %in% genes,
+      ,
+      drop = FALSE
+    ]
+  }
+)
+
+gene_set_summary <- data.frame(
+  Gene_set = names(gene_sets),
+  Reference_genes = lengths(gene_sets),
+  Matched_genes = vapply(
+    matched_gene_sets,
+    nrow,
+    integer(1)
+  )
+)
+
+write.csv(
+  gene_set_summary,
+  file.path(output_dir, "gene_set_summary.csv"),
+  row.names = FALSE
+)
+
+gene_set_summary
+```
+
+# Descriptive statistics
+
+Median absolute log2 fold changes, standard
+deviations and bootstrap 95% confidence intervals
+were calculated for each sex.
+
+```{r descriptive-statistics}
+median_ci <- function(x, n_boot = 10000L) {
+
+  bootstrap_medians <- replicate(
+    n_boot,
+    median(
+      sample(
+        x,
+        size = length(x),
+        replace = TRUE
+      )
+    )
+  )
+
+  quantile(
+    bootstrap_medians,
+    probs = c(0.025, 0.975),
+    names = FALSE
+  )
+}
+
+summarize_magnitude <- function(x, sex, gene_set) {
+
+  ci <- median_ci(x)
+
+  data.frame(
+    Gene_set = gene_set,
+    Sex = sex,
+    N = length(x),
+    Median = median(x),
+    SD = sd(x),
+    CI_lower = ci[1],
+    CI_upper = ci[2]
+  )
+}
+
+summary_results <- list()
+test_results <- list()
+plot_results <- list()
+```
+
+# Paired Wilcoxon signed-rank tests
+
+```{r magnitude-analysis}
+for (gene_set in names(matched_gene_sets)) {
+
+  dat <- matched_gene_sets[[gene_set]]
+
+  if (nrow(dat) < 2L) {
+    stop("Insufficient matched genes: ", gene_set)
+  }
+
+  female <- dat$abs_log2FC_Female
+  male <- dat$abs_log2FC_Male
+
+  summary_results[[gene_set]] <- rbind(
+    summarize_magnitude(
+      female, "Female", gene_set
+    ),
+    summarize_magnitude(
+      male, "Male", gene_set
+    )
+  )
+
+  paired_test <- wilcox.test(
+    female,
+    male,
+    paired = TRUE,
+    alternative = "two.sided",
+    exact = FALSE
+  )
+
+  test_results[[gene_set]] <- data.frame(
+    Gene_set = gene_set,
+    Matched_genes = nrow(dat),
+    Female_median = median(female),
+    Male_median = median(male),
+    Median_paired_difference = median(female - male),
+    Wilcoxon_statistic = unname(
+      paired_test$statistic
+    ),
+    P_value = paired_test$p.value
+  )
+
+  plot_results[[gene_set]] <- rbind(
+    data.frame(
+      Gene_set = gene_set,
+      ENSEMBL = dat$ENSEMBL,
+      Sex = "Female",
+      Absolute_log2FC = female
+    ),
+    data.frame(
+      Gene_set = gene_set,
+      ENSEMBL = dat$ENSEMBL,
+      Sex = "Male",
+      Absolute_log2FC = male
+    )
+  )
+
+  write.csv(
+    dat,
+    file.path(
+      output_dir,
+      paste0(gene_set, "_matched_fold_changes.csv")
+    ),
+    row.names = FALSE
+  )
+}
+
+magnitude_summary <- do.call(
+  rbind,
+  summary_results
+)
+
+wilcoxon_results <- do.call(
+  rbind,
+  test_results
+)
+
+rownames(magnitude_summary) <- NULL
+rownames(wilcoxon_results) <- NULL
+
+write.csv(
+  magnitude_summary,
+  file.path(output_dir, "magnitude_summary.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  wilcoxon_results,
+  file.path(output_dir, "paired_wilcoxon_results.csv"),
+  row.names = FALSE
+)
+
+magnitude_summary
+wilcoxon_results
+```
+
+# Distribution of absolute fold changes
+
+```{r distribution-plot, fig.width=8, fig.height=6}
+plot_data <- do.call(
+  rbind,
+  plot_results
+)
+
+plot_data$Sex <- factor(
+  plot_data$Sex,
+  levels = c("Female", "Male")
+)
+
+p_distribution <- ggplot(
+  plot_data,
+  aes(
+    x = Sex,
+    y = Absolute_log2FC,
+    fill = Sex
+  )
+) +
+  geom_violin(
+    trim = TRUE,
+    alpha = 0.5
+  ) +
+  geom_boxplot(
+    width = 0.18,
+    outlier.shape = NA
+  ) +
+  facet_wrap(
+    ~ Gene_set,
+    scales = "free_y"
+  ) +
+  scale_fill_manual(
+    values = sex_colors
+  ) +
+  labs(
+    x = NULL,
+    y = expression("|" * log[2] * "FC|")
+  ) +
+  theme_publication() +
+  theme(
+    legend.position = "none"
+  )
+
+p_distribution
+
+save_plot(
+  p_distribution,
+  file.path(
+    output_dir,
+    "absolute_fold_change_distributions"
+  ),
+  width = 8,
+  height = 6
+)
+```
+
+# Median magnitude and confidence intervals
+
+```{r median-plot, fig.width=7, fig.height=5}
+p_median <- ggplot(
+  magnitude_summary,
+  aes(
+    x = Gene_set,
+    y = Median,
+    color = Sex
+  )
+) +
+  geom_point(
+    position = position_dodge(width = 0.4),
+    size = 3
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = CI_lower,
+      ymax = CI_upper
+    ),
+    position = position_dodge(width = 0.4),
+    width = 0.15
+  ) +
+  scale_color_manual(
+    values = sex_colors
+  ) +
+  labs(
+    x = NULL,
+    y = expression("Median |" * log[2] * "FC|"),
+    color = "Sex"
+  ) +
+  theme_publication()
+
+p_median
+
+save_plot(
+  p_median,
+  file.path(
+    output_dir,
+    "median_magnitude_95CI"
+  ),
+  width = 7,
+  height = 5
+)
+```
+
+# Export analysis object
+
+```{r export}
+saveRDS(
+  list(
+    matched_gene_sets = matched_gene_sets,
+    summary = magnitude_summary,
+    tests = wilcoxon_results
+  ),
+  file.path(
+    output_dir,
+    "magnitude_analysis_results.rds"
+  )
+)
+```
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    output_dir,
+    "sessionInfo_magnitude.txt"
+  )
+)
+
+sessionInfo()
+```
