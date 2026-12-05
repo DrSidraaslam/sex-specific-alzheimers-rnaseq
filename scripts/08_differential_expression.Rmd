@@ -10,7 +10,6 @@ params:
   input_file: "results/QC/RNAseq_cleaned_pipeline.rds"
   output_dir: "results/DESeq2"
   fdr: 0.05
-  remove_sex_chromosomes: false
 ---
 
 ## 1. Setup
@@ -125,8 +124,7 @@ for (v in covariates) {
     stop(
       paste(
         "Missing or non-finite values in",
-        v,
-        "- verify original missing-value handling."
+        v
       )
     )
   }
@@ -234,20 +232,16 @@ run_deseq <- function(
     ref = group2
   )
 
-  # Optional autosomal analysis for
-  # female-versus-male comparisons
+  # Retain autosomal genes for sex-based comparisons
 
-  if (
-    sex_comparison &&
-    params$remove_sex_chromosomes
-  ) {
+  if (sex_comparison) {
 
     stopifnot(
       "CHR" %in% colnames(gene_info)
     )
 
-    keep <- !gene_info$CHR %in%
-      c("chrX", "chrY", "X", "Y")
+    keep <- !(gene_info$CHR %in%
+      c("chrX", "chrY", "X", "Y"))
 
     sub_counts <- sub_counts[
       keep, , drop = FALSE
@@ -371,8 +365,7 @@ run_deseq <- function(
     , drop = FALSE
   ]
 
-  # Save complete results, including
-  # non-significant genes and Wald statistics
+  # Save complete differential expression results
 
   write.csv(
     res_df,
@@ -424,7 +417,7 @@ run_deseq <- function(
 
   # Save normalized counts for visualization
 
-  normalized_counts <- counts(
+  normalized_counts <- DESeq2::counts(
     dds,
     normalized = TRUE
   )
@@ -763,9 +756,7 @@ save_plot(
 
 ### 10.1 Gene set enrichment analysis
 
-Genes are ranked using DESeq2 Wald statistics
-rather than log2 fold changes or adjusted
-p-values.
+Genes are ranked using DESeq2 Wald statistics.
 
 All genes with finite Wald statistics are
 retained, irrespective of differential
