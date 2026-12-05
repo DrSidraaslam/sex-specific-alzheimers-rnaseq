@@ -1,0 +1,436 @@
+
+---
+title: "Differential Expression Analysis"
+output: html_document
+params:
+  input_file: "results/QC/RNAseq_cleaned_pipeline.rds"
+  output_dir: "results/DESeq2"
+  fdr: 0.05
+---
+
+## 1. Load required packages
+
+```{r setup, message=FALSE, warning=FALSE}
+library(DESeq2)
+library(ggplot2)
+
+dir.create(params$output_dir,
+           recursive = TRUE,
+           showWarnings = FALSE)
+```
+
+## 2. Load processed expression data
+
+```{r load-data}
+rna <- readRDS(params$input_file)
+
+counts <- rna$counts
+meta <- rna$meta
+gene_info <- rna$gene_info
+
+stopifnot(
+  identical(colnames(counts), rownames(meta)),
+  identical(rownames(counts), rownames(gene_info)),
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts))
+)
+
+dim(counts)
+table(meta$Diagnosis)
+```
+
+## 3. Prepare metadata
+
+Differential expression models adjust for age,
+postmortem interval (PMI), and RNA integrity
+number (RIN).
+
+```{r prepare-metadata}
+meta$Diagnosis <- factor(
+  meta$Diagnosis,
+  levels = c("ND_F", "AD_F", "ND_M", "AD_M")
+)
+
+covariates <- c("age", "PMI", "RIN")
+
+stopifnot(all(covariates %in% colnames(meta)))
+
+for (v in covariates) {
+  stopifnot(is.numeric(meta[[v]]))
+  stopifnot(all(is.finite(meta[[v]])))
+}
+
+stopifnot(!anyNA(meta$Diagnosis))
+
+summary(meta[, covariates])
+table(meta$Diagnosis)
+```
+
+## 4. Define differential expression function
+
+Sex chromosome genes are retained for disease
+comparisons and excluded for comparisons between
+females and males.
+
+```{r deseq-function}
+run_deseq <- function(group1,
+                      group2,
+                      output_name,
+                      remove_sex_chr = FALSE) {
+
+  message("Running: ", group1, " vs ", group2)
+
+  selected_samples <- meta$Diagnosis %in%
+    c(group1, group2)
+
+  sub_meta <- meta[selected_samples, , drop = FALSE]
+
+  sub_counts <- counts[
+    , rownames(sub_meta), drop = FALSE
+  ]
+
+  sub_meta$Diagnosis <- droplevels(
+    sub_meta$Diagnosis
+  )
+
+  sub_meta$Diagnosis <- relevel(
+    sub_meta$Diagnosis,
+    ref = group2
+  )
+
+  # Exclude sex chromosome genes when applicable
+
+  if (remove_sex_chr) {
+
+    chr_column <- intersect(
+      c("CHR", "CH"), colnames(gene_info)
+    )
+
+    if (length(chr_column) == 0) {
+      stop("Chromosome annotation is missing.")
+    }
+
+    chr <- gene_info[[chr_column[1]]]
+
+    keep_genes <- !chr %in%
+      c("chrX", "chrY", "X", "Y")
+
+    sub_counts <- sub_counts[
+      keep_genes, , drop = FALSE
+    ]
+  }
+
+  # Remove genes with zero counts across
+  # all samples in the selected comparison
+
+  sub_counts <- sub_counts[
+    rowSums(sub_counts) > 0, , drop = FALSE
+  ]
+
+  stopifnot(
+    identical(
+      colnames(sub_counts),
+      rownames(sub_meta)
+    )
+  )
+
+  # Check model identifiability
+
+  model <- model.matrix(
+    ~ age + PMI + RIN + Diagnosis,
+    data = sub_meta
+  )
+
+  if (qr(model)$rank < ncol(model)) {
+    stop("Design matrix is not full rank.")
+  }
+
+  # Construct DESeq2 dataset
+
+  dds <- DESeqDataSetFromMatrix(
+    countData = sub_counts,
+    colData = sub_meta,
+    design = ~ age + PMI + RIN + Diagnosis
+  )
+
+  # Estimate size factors, dispersions,
+  # and negative binomial GLMs
+
+  dds <- DESeq(dds)
+
+  # Extract differential expression results
+
+  res <- results(
+    dds,
+    contrast = c(
+      "Diagnosis", group1, group2
+    ),
+    alpha = params$fdr
+  )
+
+  res_df <- as.data.frame(res)
+
+  res_df$ENSEMBL <- rownames(res_df)
+
+  annotation <- gene_info[
+    match(
+      res_df$ENSEMBL,
+      rownames(gene_info)
+    ),
+    , drop = FALSE
+  ]
+
+  annotation_columns <- intersect(
+    c("SYMBOL", "GENETYPE", "CHR", "CH"),
+    colnames(annotation)
+  )
+
+  res_df <- cbind(
+    res_df,
+    annotation[, annotation_columns,
+               drop = FALSE]
+  )
+
+  res_df <- res_df[
+    order(res_df$padj, na.last = TRUE),
+    , drop = FALSE
+  ]
+
+  # Identify significant genes
+
+  significant <- res_df[
+    !is.na(res_df$padj) &
+      res_df$padj < params$fdr,
+    , drop = FALSE
+  ]
+
+  upregulated <- significant[
+    significant$log2FoldChange > 0,
+    , drop = FALSE
+  ]
+
+  downregulated <- significant[
+    significant$log2FoldChange < 0,
+    , drop = FALSE
+  ]
+
+  # Export complete and significant results
+
+  write.csv(
+    res_df,
+    file.path(
+      params$output_dir,
+      paste0(output_name, "_all_genes.csv")
+    ),
+    row.names = FALSE
+  )
+
+  write.csv(
+    significant,
+    file.path(
+      params$output_dir,
+      paste0(output_name, "_significant.csv")
+    ),
+    row.names = FALSE
+  )
+
+  saveRDS(
+    dds,
+    file.path(
+      params$output_dir,
+      paste0(output_name, "_dds.rds")
+    )
+  )
+
+  # Summarize differential expression
+
+  summary_df <- data.frame(
+    Contrast = output_name,
+    Samples = ncol(dds),
+    Genes = nrow(dds),
+    Significant = nrow(significant),
+    Upregulated = nrow(upregulated),
+    Downregulated = nrow(downregulated)
+  )
+
+  print(summary_df)
+
+  return(list(
+    dds = dds,
+    results = res_df,
+    significant = significant,
+    summary = summary_df
+  ))
+}
+```
+
+## 5. Disease-associated differential expression
+
+### 5.1 Females: AD versus controls
+
+```{r female-disease}
+AD_F_vs_ND_F <- run_deseq(
+  group1 = "AD_F",
+  group2 = "ND_F",
+  output_name = "AD_F_vs_ND_F",
+  remove_sex_chr = FALSE
+)
+```
+
+### 5.2 Males: AD versus controls
+
+```{r male-disease}
+AD_M_vs_ND_M <- run_deseq(
+  group1 = "AD_M",
+  group2 = "ND_M",
+  output_name = "AD_M_vs_ND_M",
+  remove_sex_chr = FALSE
+)
+```
+
+## 6. Sex-associated differential expression
+
+### 6.1 Females versus males in AD
+
+```{r ad-sex}
+AD_F_vs_AD_M <- run_deseq(
+  group1 = "AD_F",
+  group2 = "AD_M",
+  output_name = "AD_F_vs_AD_M",
+  remove_sex_chr = TRUE
+)
+```
+
+### 6.2 Females versus males in controls
+
+```{r control-sex}
+ND_F_vs_ND_M <- run_deseq(
+  group1 = "ND_F",
+  group2 = "ND_M",
+  output_name = "ND_F_vs_ND_M",
+  remove_sex_chr = TRUE
+)
+```
+
+## 7. Summarize differential expression results
+
+```{r deg-summary}
+deg_summary <- rbind(
+  AD_F_vs_ND_F$summary,
+  AD_M_vs_ND_M$summary,
+  AD_F_vs_AD_M$summary,
+  ND_F_vs_ND_M$summary
+)
+
+print(deg_summary)
+
+write.csv(
+  deg_summary,
+  file.path(
+    params$output_dir,
+    "DEG_summary.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+## 8. Volcano plots
+
+```{r volcano-function}
+plot_volcano <- function(res, contrast_name) {
+
+  plot_data <- res[
+    !is.na(res$padj) &
+      is.finite(res$log2FoldChange),
+    , drop = FALSE
+  ]
+
+  plot_data$Status <- "Not significant"
+
+  plot_data$Status[
+    plot_data$padj < params$fdr &
+      plot_data$log2FoldChange > 0
+  ] <- "Upregulated"
+
+  plot_data$Status[
+    plot_data$padj < params$fdr &
+      plot_data$log2FoldChange < 0
+  ] <- "Downregulated"
+
+  plot_data$neg_log10_fdr <- -log10(
+    pmax(
+      plot_data$padj,
+      .Machine$double.xmin
+    )
+  )
+
+  p <- ggplot(
+    plot_data,
+    aes(
+      x = log2FoldChange,
+      y = neg_log10_fdr,
+      color = Status
+    )
+  ) +
+    geom_point(alpha = 0.65, size = 1.4) +
+    geom_hline(
+      yintercept = -log10(params$fdr),
+      linetype = "dashed"
+    ) +
+    scale_color_manual(
+      values = c(
+        "Upregulated" = "#B2182B",
+        "Downregulated" = "#2166AC",
+        "Not significant" = "grey75"
+      )
+    ) +
+    labs(
+      title = contrast_name,
+      x = "Log2 fold change",
+      y = "-Log10 adjusted p-value",
+      color = NULL
+    ) +
+    theme_classic()
+
+  ggsave(
+    file.path(
+      params$output_dir,
+      paste0(contrast_name, "_volcano.pdf")
+    ),
+    p,
+    width = 7,
+    height = 6
+  )
+
+  return(p)
+}
+```
+
+```{r volcano-plots}
+plot_volcano(
+  AD_F_vs_ND_F$results,
+  "AD_F_vs_ND_F"
+)
+
+plot_volcano(
+  AD_M_vs_ND_M$results,
+  "AD_M_vs_ND_M"
+)
+
+plot_volcano(
+  AD_F_vs_AD_M$results,
+  "AD_F_vs_AD_M"
+)
+
+plot_volcano(
+  ND_F_vs_ND_M$results,
+  "ND_F_vs_ND_M"
+)
+```
+
+## 9. Session information
+
+```{r session-info}
+sessionInfo()
+```
