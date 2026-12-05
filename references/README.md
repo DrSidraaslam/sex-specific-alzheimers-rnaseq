@@ -1,72 +1,46 @@
-mkdir -p references
 
-cd references
+# Reference Resources
 
-# Download human reference genome
-wget https://ftp.ensembl.org/pub/release-99/fasta/homo_sapiens/dna/Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz
+This directory contains external reference resources
+required for the RNA-seq analysis pipeline.
 
-# Download gene annotation
-wget https://ftp.ensembl.org/pub/release-99/gtf/homo_sapiens/Homo_sapiens.GRCh38.99.gtf.gz
+## Human Reference Genome and Gene Annotation
 
-# Decompress reference files
-gunzip Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz
-gunzip Homo_sapiens.GRCh38.99.gtf.gz
+- Genome assembly: GRCh38
+- Annotation: Ensembl release 99
+- Source: https://ftp.ensembl.org/pub/release-99/
 
-## GENCODE Annotation for Downstream Analysis
+## GENCODE Annotation
 
-GENCODE human release 49 (GRCh38.p14) is used for
-downstream gene annotation, gene biotype classification,
-chromosome identification, and gene symbol mapping.
+- Release: GENCODE v49
+- Annotation type: Basic gene annotation
+- Source: https://www.gencodegenes.org/human/release_49.html
+- Required file: gencode_v49_annotation.rds
 
-Source: https://www.gencodegenes.org/human/release_49.html
+## Cell-Type Marker Genes
 
-### Download the annotation
+- Source: Mathys et al. (2019)
+- Required file: marker.txt
 
-Run the following commands from the repository root:
+## Synaptic Gene Set
 
-```bash
-mkdir -p references
+- Source: https://www.syngoportal.org/
+- Required file: SynGO_genes.txt
 
-wget -P references/ \
-    https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_49/gencode.v49.basic.annotation.gtf.gz
-```
+## Mitochondrial Gene Set
 
-### Generate the gene annotation RDS file
+- Source: https://www.broadinstitute.org/mitocarta
+- Required file: MitoCarta_genes.txt
 
-The GTF annotation is imported using the Bioconductor
-package `rtracklayer`. Gene-level features are extracted
-and converted into a structured annotation table.
+## Frontal Cortex Regulatory Network
 
-```r
-library(rtracklayer)
+- Source: https://mergeomics.research.idre.ucla.edu/
+- Required file: frontal_cortex_bayesian_network.txt
 
-gtf <- import(
-    "references/gencode.v49.basic.annotation.gtf.gz"
-)
+## Reference Preparation
 
-genes <- gtf[gtf$type == "gene"]
+Large reference files and generated STAR genome indices
+are not distributed with this repository.
 
-annotation <- data.frame(
-    ENSEMBL = sub("\\.[0-9]+$", "", genes$gene_id),
-    SYMBOL = genes$gene_name,
-    GENETYPE = genes$gene_type,
-    CHR = as.character(seqnames(genes)),
-    stringsAsFactors = FALSE
-)
-
-annotation <- unique(annotation)
-
-stopifnot(!anyDuplicated(annotation$ENSEMBL))
-
-saveRDS(
-    annotation,
-    "references/gencode_v49_annotation.rds"
-)
-```
-
-The generated RDS file is required for transcriptomic
-sex verification and downstream gene filtering.
-
-The original GTF and generated annotation files are
-not distributed with this repository.
-
+Reference resources must be prepared before running
+the corresponding analysis scripts.
