@@ -1,0 +1,953 @@
+---
+title: "Multiscale Gene Co-expression Network Analysis"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  project_dir: "."
+  n_cores: 1
+---
+
+# Overview
+
+Gene co-expression networks were constructed using
+Multiscale Embedded Gene Co-expression Network
+Analysis (MEGENA).
+
+Module eigengenes were evaluated across diagnostic
+and sex-specific contrasts, including a formal
+sex-by-diagnosis interaction model.
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+library(edgeR)
+library(limma)
+library(MEGENA)
+library(igraph)
+library(WGCNA)
+library(ggplot2)
+
+root <- normalizePath(
+  params$project_dir,
+  mustWork = TRUE
+)
+
+source(file.path(root, "scripts", "config.R"))
+
+input_file <- file.path(
+  root, "results", "expression_data",
+  "RNAseq_cohort_selected.rds"
+)
+
+output_dir <- file.path(
+  root, "results", "MEGENA"
+)
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+n_cores <- as.integer(params$n_cores)
+
+stopifnot(
+  length(n_cores) == 1L,
+  is.finite(n_cores),
+  n_cores >= 1L
+)
+
+fdr_threshold <- 0.05
+
+set.seed(42)
+```
+
+# Load expression data
+
+```{r load-data}
+rna <- readRDS(input_file)
+
+counts <- rna$counts
+metadata <- rna$meta
+gene_info <- rna$gene_info
+
+stopifnot(
+  identical(
+    colnames(counts),
+    rownames(metadata)
+  ),
+  identical(
+    rownames(counts),
+    rownames(gene_info)
+  ),
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts))
+)
+
+metadata$Diagnosis <- factor(
+  metadata$Diagnosis,
+  levels = c(
+    "ND_F", "AD_F",
+    "ND_M", "AD_M"
+  )
+)
+
+metadata$Sex <- factor(
+  metadata$Sex,
+  levels = c("Male", "Female")
+)
+
+metadata$Disease <- factor(
+  metadata$Disease,
+  levels = c("CU", "ADD")
+)
+
+stopifnot(
+  !anyNA(metadata$Diagnosis),
+  !anyNA(metadata$Sex),
+  !anyNA(metadata$Disease)
+)
+
+for (variable in c("age", "PMI", "RIN")) {
+
+  x <- metadata[[variable]]
+
+  if (!is.numeric(x) ||
+      any(!is.finite(x)) ||
+      sd(x) == 0) {
+    stop("Invalid covariate: ", variable)
+  }
+
+  metadata[[paste0(variable, "_z")]] <-
+    as.numeric(scale(x))
+}
+```
+
+# Expression preprocessing
+
+Genes with fewer than 10 total counts across all
+samples were excluded before normalization.
+
+```{r normalization}
+initial_genes <- nrow(counts)
+
+keep <- rowSums(counts) >= 10
+
+counts <- counts[
+  keep,
+  ,
+  drop = FALSE
+]
+
+genes_after_count_filter <- nrow(counts)
+
+dge <- edgeR::DGEList(
+  counts = counts
+)
+
+dge <- edgeR::calcNormFactors(
+  dge,
+  method = "TMM"
+)
+
+voom_data <- limma::voom(
+  dge,
+  plot = FALSE
+)
+
+expression_matrix <- voom_data$E
+
+stopifnot(
+  all(is.finite(expression_matrix))
+)
+```
+
+# Select highly variable genes
+
+The top 50% of genes ranked by median absolute
+deviation were retained for network construction.
+
+```{r variable-genes}
+gene_mad <- apply(
+  expression_matrix,
+  1,
+  mad
+)
+
+ranked_genes <- order(
+  -gene_mad,
+  rownames(expression_matrix)
+)
+
+n_variable <- floor(
+  nrow(expression_matrix) * 0.5
+)
+
+selected <- head(
+  ranked_genes,
+  n_variable
+)
+
+selected <- selected[
+  is.finite(gene_mad[selected]) &
+    gene_mad[selected] > 0
+]
+
+network_expression <- expression_matrix[
+  selected,
+  ,
+  drop = FALSE
+]
+
+stopifnot(
+  nrow(network_expression) >= 100L
+)
+
+filtering_summary <- data.frame(
+  Stage = c(
+    "Initial expression matrix",
+    "Total count filtering",
+    "Highly variable genes"
+  ),
+  Genes = c(
+    initial_genes,
+    genes_after_count_filter,
+    nrow(network_expression)
+  )
+)
+
+write.csv(
+  filtering_summary,
+  file.path(
+    output_dir,
+    "network_gene_filtering.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  network_expression,
+  file.path(
+    output_dir,
+    "network_expression_matrix.rds"
+  )
+)
+
+filtering_summary
+```
+
+# Signed Pearson correlation analysis
+
+Significant gene-pair correlations were identified
+using 1,000 permutations and an FDR threshold of
+0.05.
+
+```{r correlation-analysis}
+set.seed(42)
+
+correlation_edges <- MEGENA::calculate.correlation(
+  datExpr = network_expression,
+  doPerm = 1000,
+  doPar = n_cores > 1,
+  num.cores = n_cores,
+  method = "pearson",
+  FDR.cutoff = fdr_threshold,
+  is.signed = TRUE,
+  output.permFDR = TRUE,
+  output.corTable = TRUE,
+  saveto = output_dir
+)
+
+correlation_edges <- as.data.frame(
+  correlation_edges
+)
+
+stopifnot(
+  ncol(correlation_edges) >= 3L,
+  nrow(correlation_edges) > 0L
+)
+
+correlation_edges <- correlation_edges[
+  ,
+  1:3,
+  drop = FALSE
+]
+
+colnames(correlation_edges) <- c(
+  "Gene1", "Gene2", "Weight"
+)
+
+correlation_edges <- correlation_edges[
+  order(
+    correlation_edges$Weight,
+    decreasing = TRUE
+  ),
+  ,
+  drop = FALSE
+]
+
+saveRDS(
+  correlation_edges,
+  file.path(
+    output_dir,
+    "significant_correlations.rds"
+  )
+)
+
+message(
+  "Significant gene pairs: ",
+  nrow(correlation_edges)
+)
+```
+
+# Planar Filtered Network construction
+
+```{r planar-network}
+pfn_edges <- MEGENA::calculate.PFN(
+  edgelist = correlation_edges,
+  doPar = n_cores > 1,
+  num.cores = n_cores,
+  keep.track = FALSE
+)
+
+pfn_edges <- as.data.frame(
+  pfn_edges
+)
+
+stopifnot(
+  ncol(pfn_edges) >= 3L,
+  nrow(pfn_edges) > 0L
+)
+
+pfn_edges <- pfn_edges[
+  ,
+  1:3,
+  drop = FALSE
+]
+
+colnames(pfn_edges) <- c(
+  "Gene1", "Gene2", "Weight"
+)
+
+network <- igraph::graph_from_data_frame(
+  pfn_edges,
+  directed = FALSE
+)
+
+stopifnot(
+  all(
+    igraph::V(network)$name %in%
+      rownames(network_expression)
+  )
+)
+
+write.csv(
+  pfn_edges,
+  file.path(output_dir, "PFN_edges.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  network,
+  file.path(output_dir, "PFN_network.rds")
+)
+
+network_summary <- data.frame(
+  Nodes = igraph::vcount(network),
+  Edges = igraph::ecount(network)
+)
+
+write.csv(
+  network_summary,
+  file.path(output_dir, "PFN_summary.csv"),
+  row.names = FALSE
+)
+
+network_summary
+```
+
+# Multiscale clustering and hub analysis
+
+```{r megena-clustering}
+minimum_module_size <- 50L
+
+maximum_module_size <- floor(
+  igraph::vcount(network) * 0.5
+)
+
+stopifnot(
+  maximum_module_size >= minimum_module_size
+)
+
+set.seed(42)
+
+megena_output <- MEGENA::do.MEGENA(
+  g = network,
+  do.hubAnalysis = TRUE,
+  mod.pval = 0.05,
+  hub.pval = 0.05,
+  remove.unsig = TRUE,
+  min.size = minimum_module_size,
+  max.size = maximum_module_size,
+  doPar = n_cores > 1,
+  num.cores = n_cores,
+  n.perm = 1000,
+  save.output = FALSE
+)
+
+saveRDS(
+  megena_output,
+  file.path(
+    output_dir,
+    "MEGENA_clustering_results.rds"
+  )
+)
+```
+
+# Extract significant modules
+
+```{r module-summary}
+module_summary <- MEGENA::MEGENA.ModuleSummary(
+  MEGENA.output = megena_output,
+  mod.pvalue = 0.05,
+  hub.pvalue = 0.05,
+  min.size = minimum_module_size,
+  max.size = maximum_module_size,
+  annot.table = NULL,
+  output.sig = TRUE
+)
+
+modules <- module_summary$modules
+
+stopifnot(
+  length(modules) > 0L,
+  !is.null(names(modules)),
+  !anyDuplicated(names(modules))
+)
+
+write.csv(
+  module_summary$module.table,
+  file.path(
+    output_dir,
+    "MEGENA_module_summary.csv"
+  ),
+  row.names = FALSE
+)
+
+saveRDS(
+  modules,
+  file.path(
+    output_dir,
+    "MEGENA_modules.rds"
+  )
+)
+
+module_membership <- do.call(
+  rbind,
+  lapply(
+    names(modules),
+    function(module_id) {
+
+      genes <- unique(
+        as.character(modules[[module_id]])
+      )
+
+      data.frame(
+        Module = module_id,
+        ENSEMBL = genes
+      )
+    }
+  )
+)
+
+module_membership$SYMBOL <- gene_info$SYMBOL[
+  match(
+    module_membership$ENSEMBL,
+    gene_info$ENSEMBL
+  )
+]
+
+write.csv(
+  module_membership,
+  file.path(
+    output_dir,
+    "MEGENA_module_membership.csv"
+  ),
+  row.names = FALSE
+)
+
+message(
+  "Significant modules: ",
+  length(modules)
+)
+```
+
+# Calculate module eigengenes
+
+MEGENA modules may overlap. Eigengenes were
+therefore calculated independently for each module
+using the WGCNA moduleEigengenes function.
+
+```{r module-eigengenes}
+eigengenes <- lapply(
+  names(modules),
+  function(module_id) {
+
+    genes <- unique(
+      as.character(modules[[module_id]])
+    )
+
+    genes <- intersect(
+      genes,
+      rownames(network_expression)
+    )
+
+    if (length(genes) < minimum_module_size) {
+      stop(
+        "Insufficient expression genes: ",
+        module_id
+      )
+    }
+
+    module_expression <- t(
+      network_expression[
+        genes,
+        ,
+        drop = FALSE
+      ]
+    )
+
+    me <- WGCNA::moduleEigengenes(
+      expr = module_expression,
+      colors = rep(
+        "blue",
+        ncol(module_expression)
+      ),
+      align = "along average",
+      excludeGrey = FALSE
+    )
+
+    as.numeric(
+      me$eigengenes[, 1]
+    )
+  }
+)
+
+eigengene_matrix <- do.call(
+  cbind,
+  eigengenes
+)
+
+colnames(eigengene_matrix) <- names(modules)
+
+rownames(eigengene_matrix) <-
+  colnames(network_expression)
+
+stopifnot(
+  identical(
+    rownames(eigengene_matrix),
+    rownames(metadata)
+  ),
+  all(is.finite(eigengene_matrix))
+)
+
+write.csv(
+  eigengene_matrix,
+  file.path(
+    output_dir,
+    "module_eigengenes.csv"
+  )
+)
+
+saveRDS(
+  eigengene_matrix,
+  file.path(
+    output_dir,
+    "module_eigengenes.rds"
+  )
+)
+```
+
+# Differential eigengene analysis
+
+Module eigengenes were compared across four
+contrasts using limma, adjusting for age, PMI
+and RIN.
+
+```{r eigengene-model}
+design <- model.matrix(
+  ~ 0 + Diagnosis + age_z + PMI_z + RIN_z,
+  data = metadata
+)
+
+colnames(design) <- sub(
+  "^Diagnosis",
+  "",
+  colnames(design)
+)
+
+stopifnot(
+  qr(design)$rank == ncol(design)
+)
+
+contrast_matrix <- limma::makeContrasts(
+  AD_F_vs_ND_F = AD_F - ND_F,
+  AD_M_vs_ND_M = AD_M - ND_M,
+  AD_F_vs_AD_M = AD_F - AD_M,
+  ND_F_vs_ND_M = ND_F - ND_M,
+  levels = design
+)
+
+fit <- limma::lmFit(
+  t(eigengene_matrix),
+  design
+)
+
+fit <- limma::contrasts.fit(
+  fit,
+  contrast_matrix
+)
+
+fit <- limma::eBayes(fit)
+
+eigengene_results <- list()
+
+for (contrast in colnames(contrast_matrix)) {
+
+  res <- limma::topTable(
+    fit,
+    coef = contrast,
+    number = Inf,
+    adjust.method = "BH",
+    sort.by = "P"
+  )
+
+  res$Module <- rownames(res)
+
+  # Eigengene coefficients are not gene log2FC
+  names(res)[names(res) == "logFC"] <-
+    "Effect"
+
+  res$Significant <- res$adj.P.Val <
+    fdr_threshold
+
+  res$Direction <- ifelse(
+    res$Effect > 0,
+    "Positive",
+    "Negative"
+  )
+
+  write.csv(
+    res,
+    file.path(
+      output_dir,
+      paste0(contrast, "_eigengene_results.csv")
+    ),
+    row.names = FALSE
+  )
+
+  write.csv(
+    res[res$Significant, , drop = FALSE],
+    file.path(
+      output_dir,
+      paste0(contrast, "_significant_modules.csv")
+    ),
+    row.names = FALSE
+  )
+
+  eigengene_results[[contrast]] <- res
+}
+
+saveRDS(
+  eigengene_results,
+  file.path(
+    output_dir,
+    "differential_eigengene_results.rds"
+  )
+)
+```
+
+# Sex-by-diagnosis interaction analysis
+
+```{r interaction-model}
+interaction_design <- model.matrix(
+  ~ Sex * Disease + age_z + PMI_z + RIN_z,
+  data = metadata
+)
+
+stopifnot(
+  qr(interaction_design)$rank ==
+    ncol(interaction_design)
+)
+
+interaction_term <- "SexFemale:DiseaseADD"
+
+stopifnot(
+  interaction_term %in%
+    colnames(interaction_design)
+)
+
+interaction_fit <- limma::lmFit(
+  t(eigengene_matrix),
+  interaction_design
+)
+
+interaction_fit <- limma::eBayes(
+  interaction_fit
+)
+
+interaction_results <- limma::topTable(
+  interaction_fit,
+  coef = interaction_term,
+  number = Inf,
+  adjust.method = "BH",
+  sort.by = "P"
+)
+
+interaction_results$Module <-
+  rownames(interaction_results)
+
+names(interaction_results)[
+  names(interaction_results) == "logFC"
+] <- "Interaction_effect"
+
+interaction_results$Significant <-
+  interaction_results$adj.P.Val <
+  fdr_threshold
+
+write.csv(
+  interaction_results,
+  file.path(
+    output_dir,
+    "sex_diagnosis_interaction_results.csv"
+  ),
+  row.names = FALSE
+)
+
+write.csv(
+  interaction_results[
+    interaction_results$Significant,
+    ,
+    drop = FALSE
+  ],
+  file.path(
+    output_dir,
+    "significant_interaction_modules.csv"
+  ),
+  row.names = FALSE
+)
+```
+
+# Differential module summary
+
+```{r differential-summary}
+differential_summary <- do.call(
+  rbind,
+  lapply(
+    names(eigengene_results),
+    function(contrast) {
+
+      res <- eigengene_results[[contrast]]
+
+      data.frame(
+        Contrast = contrast,
+        Significant = sum(res$Significant),
+        Positive = sum(
+          res$Significant & res$Effect > 0
+        ),
+        Negative = sum(
+          res$Significant & res$Effect < 0
+        )
+      )
+    }
+  )
+)
+
+write.csv(
+  differential_summary,
+  file.path(
+    output_dir,
+    "differential_module_summary.csv"
+  ),
+  row.names = FALSE
+)
+
+differential_summary
+```
+
+# Identify candidate modules for key driver analysis
+
+```{r candidate-modules}
+female_disease <- eigengene_results[
+  ["AD_F_vs_ND_F"]
+]
+
+add_sex <- eigengene_results[
+  ["AD_F_vs_AD_M"]
+]
+
+candidate_modules <- intersect(
+  female_disease$Module[
+    female_disease$Significant
+  ],
+  add_sex$Module[
+    add_sex$Significant
+  ]
+)
+
+candidate_results <- female_disease[
+  female_disease$Module %in%
+    candidate_modules,
+  ,
+  drop = FALSE
+]
+
+candidate_results$ADD_sex_FDR <-
+  add_sex$adj.P.Val[
+    match(
+      candidate_results$Module,
+      add_sex$Module
+    )
+  ]
+
+candidate_results <- candidate_results[
+  order(candidate_results$adj.P.Val),
+  ,
+  drop = FALSE
+]
+
+write.csv(
+  candidate_results,
+  file.path(
+    output_dir,
+    "candidate_KDA_modules.csv"
+  ),
+  row.names = FALSE
+)
+
+message(
+  "Candidate modules: ",
+  nrow(candidate_results)
+)
+```
+
+# Eigengene effect visualization
+
+```{r module-plot, fig.width=9, fig.height=7}
+plot_data <- do.call(
+  rbind,
+  lapply(
+    names(eigengene_results),
+    function(contrast) {
+
+      res <- eigengene_results[[contrast]]
+
+      data.frame(
+        Module = res$Module,
+        Contrast = contrast,
+        Effect = res$Effect,
+        FDR = res$adj.P.Val
+      )
+    }
+  )
+)
+
+plot_data <- plot_data[
+  plot_data$Module %in%
+    candidate_modules,
+  ,
+  drop = FALSE
+]
+
+if (nrow(plot_data) > 0L) {
+
+  plot_data$Label <- ifelse(
+    plot_data$FDR < fdr_threshold,
+    "*",
+    ""
+  )
+
+  p_modules <- ggplot(
+    plot_data,
+    aes(
+      x = Contrast,
+      y = Module,
+      fill = Effect
+    )
+  ) +
+    geom_tile() +
+    geom_text(
+      aes(label = Label),
+      size = 3
+    ) +
+    scale_fill_gradient2(
+      low = "#2166AC",
+      mid = "white",
+      high = "#B2182B",
+      midpoint = 0
+    ) +
+    labs(
+      x = NULL,
+      y = "MEGENA module",
+      fill = "Eigengene effect"
+    ) +
+    theme_publication() +
+    theme(
+      axis.text.x = element_text(
+        angle = 30,
+        hjust = 1
+      )
+    )
+
+  print(p_modules)
+
+  save_plot(
+    p_modules,
+    file.path(
+      output_dir,
+      "candidate_module_effects"
+    ),
+    width = 9,
+    height = max(
+      7,
+      length(candidate_modules) * 0.2
+    )
+  )
+}
+```
+
+# Export network analysis object
+
+```{r export}
+saveRDS(
+  list(
+    modules = modules,
+    module_table = module_summary$module.table,
+    eigengenes = eigengene_matrix,
+    differential_results = eigengene_results,
+    interaction_results = interaction_results,
+    candidate_modules = candidate_results
+  ),
+  file.path(
+    output_dir,
+    "MEGENA_analysis_results.rds"
+  )
+)
+```
+
+# Software information
+
+```{r session-info}
+writeLines(
+  capture.output(sessionInfo()),
+  file.path(
+    output_dir,
+    "sessionInfo_MEGENA.txt"
+  )
+)
+
+sessionInfo()
+```
