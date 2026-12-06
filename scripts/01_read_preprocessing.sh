@@ -18,14 +18,11 @@ set -euo pipefail
 # 4. Consolidated quality reporting (MultiQC)
 # ============================================================
 
-# Load software
-
-module load fastp/0.23.2
-module load fastqc/0.11.7
-
-# Activate the MultiQC environment if required
-# module load mamba/latest
-# source activate multiqc
+# Software dependencies
+# Activate the rnaseq_preprocessing Conda environment
+# before submitting this script.
+#
+# conda activate rnaseq_preprocessing
 
 # ============================================================
 # Input arguments
