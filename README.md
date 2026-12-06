@@ -111,6 +111,45 @@ preprocessing and downstream transcriptomic analysis.
 - [Preprocessing environment](environments/preprocessing.yml)
 - [Analysis environment](environments/analysis.yml)
 
+## Pipeline Execution
+
+### Environment Setup
+
+Create and activate the preprocessing environment:
+
+```bash
+mamba env create -f environments/preprocessing.yml
+conda activate rnaseq_preprocessing
+```
+
+### Read Preprocessing
+
+Submit the preprocessing workflow on a Slurm-based HPC system:
+
+```bash
+sbatch scripts/01_read_preprocessing.sh raw_fastq filtered_reads
+```
+
+The workflow includes:
+
+- Raw-read quality assessment using FastQC.
+- Paired-end read preprocessing using fastp.
+- Post-filtering quality assessment using FastQC.
+- Integrated quality reporting using MultiQC.
+
+### Pipeline Validation
+
+The read preprocessing workflow was successfully tested
+on the Arizona State University Sol HPC cluster using
+two paired-end human frontal cortex RNA-seq samples.
+
+All expected filtered FASTQ files, FastQC reports,
+fastp reports, and MultiQC reports were generated
+successfully.
+
+Full-cohort scalability and downstream workflow
+validation are ongoing.
+
 ## Data Availability
 
 The RNA-seq data associated with this study are available
