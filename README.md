@@ -113,14 +113,17 @@ preprocessing and downstream transcriptomic analysis.
 
 ## Data Availability
 
+The RNA-seq data associated with this study are available
+through Synapse under controlled access.
+
+Researchers may request access through Synapse, subject
+to the applicable data access requirements.
+
+Synapse accession: syn52781933
+
 Individual-level clinical metadata and sequencing data
-are not included in this repository.
+are not distributed with this repository.
 
-## Development Status
-
-The pipeline is undergoing portability and reproducibility
-testing. The repository includes an extended preprocessing
-workflow with pre and post-filtering quality assessment.
 
 ## Author
 
