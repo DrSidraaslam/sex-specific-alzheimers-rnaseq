@@ -137,18 +137,71 @@ The workflow includes:
 - Post-filtering quality assessment using FastQC.
 - Integrated quality reporting using MultiQC.
 
-### Pipeline Validation
 
-The read preprocessing workflow was successfully tested
+### Genome Indexing and STAR Alignment
+
+```bash
+bash scripts/02_STAR_alignment.sh run \
+  references/genome.fa \
+  references/annotation.gtf \
+  genome_index \
+  filtered_reads \
+  alignment \
+  data/sample_list.txt
+```
+
+The reference FASTA and GTF paths are illustrative and
+should be replaced with the actual reference file paths.
+
+The workflow supports:
+
+- Reference genome index generation.
+- Parallel paired-end alignment using STAR.
+- Coordinate-sorted BAM file generation.
+- Gene-level quantification using STAR GeneCounts.
+- Integrated alignment quality reporting using MultiQC.
+
+### Gene Count Matrix Generation
+
+```bash
+Rscript scripts/03_create_count_matrix.R alignment data
+```
+
+The script extracts unstranded raw gene counts from STAR
+ReadsPerGene.out.tab files, removes STAR summary rows,
+verifies consistent gene identifiers and ordering across
+samples, and generates a gene-by-sample count matrix
+in CSV and RDS formats.
+
+## Pipeline Validation and Reproducibility
+
+The first three pipeline stages were successfully tested
 on the Arizona State University Sol HPC cluster using
 two paired-end human frontal cortex RNA-seq samples.
 
-All expected filtered FASTQ files, FastQC reports,
-fastp reports, and MultiQC reports were generated
-successfully.
+| Pipeline Stage | Validation Status |
+| --- | --- |
+| Read preprocessing | Passed |
+| Raw and filtered read quality assessment | Passed |
+| STAR alignment using an existing genome index | Passed |
+| Gene-level quantification | Passed |
+| MultiQC reporting | Passed |
+| Gene count matrix generation | Passed |
+| Comparison with original gene counts | Exact match |
 
-Full-cohort scalability and downstream workflow
-validation are ongoing.
+Both validation samples achieved greater than 91%
+unique mapping efficiency using STAR 2.7.11a and
+the existing GRCh38 genome index constructed with
+Ensembl release 99 annotation.
+
+The newly generated raw gene counts were identical
+to those obtained in the original analysis for both
+validation samples, with zero discrepancies across
+all genes.
+
+Independent genome index generation, full-cohort
+reproducibility, and downstream workflow validation
+remain ongoing.
 
 ## Data Availability
 
