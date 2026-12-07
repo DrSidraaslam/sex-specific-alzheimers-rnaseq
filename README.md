@@ -199,6 +199,30 @@ representative samples. XIST and five Y chromosome-associated
 markers showed expression patterns concordant with
 metadata-reported sex in both samples.
 
+### Metadata and Quality Assessment
+
+Run from the repository root using the analysis environment:
+
+```bash
+Rscript -e '
+project_root <- normalizePath(".", mustWork = TRUE)
+rmarkdown::render(
+  input = file.path(project_root, "scripts",
+                    "05_metadata_and_quality_assessment.Rmd"),
+  params = list(project_dir = project_root),
+  knit_root_dir = project_root
+)
+'
+```
+
+Successfully tested using the retained cohort of 113 samples.
+Clinical summaries, cohort distributions, assigned gene counts,
+PCA plots and quality assessment reports were generated.
+
+No additional PCA outlier candidates were identified.
+Reproduction of the original sample exclusions requires
+the complete pre-exclusion cohort.
+
 ## Pipeline Validation and Reproducibility
 
 The first three pipeline stages were successfully tested
