@@ -173,6 +173,32 @@ verifies consistent gene identifiers and ordering across
 samples, and generates a gene-by-sample count matrix
 in CSV and RDS formats.
 
+### Transcriptomic Sex Verification
+
+Activate the analysis environment:
+
+```bash
+conda activate rnaseq_analysis
+```
+
+Run from the repository root:
+
+```bash
+Rscript -e '
+project_root <- normalizePath(".", mustWork = TRUE)
+rmarkdown::render(
+  input = file.path(project_root, "scripts", "04_sex_check.Rmd"),
+  params = list(project_dir = project_root),
+  knit_root_dir = project_root
+)
+'
+```
+
+Sex verification was successfully validated using two
+representative samples. XIST and five Y chromosome-associated
+markers showed expression patterns concordant with
+metadata-reported sex in both samples.
+
 ## Pipeline Validation and Reproducibility
 
 The first three pipeline stages were successfully tested
