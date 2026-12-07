@@ -28,10 +28,9 @@ dependencies:
   - r-bc3net
 
   # Network analysis
-  - r-megena
   - r-wgcna
   - r-igraph
-  - bioconductor-mergeomics=1.26.0
+  
 
   # Visualization
   - r-ggplot2
