@@ -115,10 +115,16 @@ preprocessing and downstream transcriptomic analysis.
 
 ### Environment Setup
 
-Create and activate the preprocessing environment:
+Create the Conda environments:
 
 ```bash
 mamba env create -f environments/preprocessing.yml
+mamba env create -f environments/analysis.yml
+```
+
+Activate the preprocessing environment:
+
+```bash
 conda activate rnaseq_preprocessing
 ```
 
@@ -137,6 +143,7 @@ The workflow includes:
 - Post-filtering quality assessment using FastQC.
 - Integrated quality reporting using MultiQC.
 
+Filtered FASTQ files and quality assessment reports are saved in `filtered_reads/`.
 
 ### Genome Indexing and STAR Alignment
 
@@ -149,17 +156,19 @@ bash scripts/02_STAR_alignment.sh run \
   alignment \
   data/sample_list.txt
 ```
+The workflow performs:
 
-The reference FASTA and GTF paths are illustrative and
-should be replaced with the actual reference file paths.
-
-The workflow supports:
-
-- Reference genome index generation.
-- Parallel paired-end alignment using STAR.
+- Reference genome index generation using STAR.
+- Parallel paired-end read alignment.
 - Coordinate-sorted BAM file generation.
 - Gene-level quantification using STAR GeneCounts.
-- Integrated alignment quality reporting using MultiQC.
+- Alignment quality assessment and reporting using MultiQC.
+
+Specify the reference FASTA and GTF file paths when
+executing the script.
+
+Alignment files, gene counts, and quality assessment
+reports are saved in `alignment/`.
 
 ### Gene Count Matrix Generation
 
@@ -172,6 +181,8 @@ ReadsPerGene.out.tab files, removes STAR summary rows,
 verifies consistent gene identifiers and ordering across
 samples, and generates a gene-by-sample count matrix
 in CSV and RDS formats.
+
+Output files are saved in `data/`.
 
 ### Transcriptomic Sex Verification
 
@@ -194,10 +205,13 @@ rmarkdown::render(
 '
 ```
 
-Sex verification was successfully validated using two
-representative samples. XIST and five Y chromosome-associated
-markers showed expression patterns concordant with
-metadata-reported sex in both samples.
+Sex verification is performed using the expression of XIST
+and five Y chromosome-associated genes (RPS4Y1, EIF1AY,
+DDX3Y, KDM5D, and UTY) to assess concordance between
+transcriptomic profiles and metadata-reported sex.
+
+Sex verification results, marker expression profiles,
+and heatmaps are saved in `results/sex_check/`.
 
 ### Metadata and Quality Assessment
 
@@ -215,43 +229,44 @@ rmarkdown::render(
 '
 ```
 
-Successfully tested using the retained cohort of 113 samples.
-Clinical summaries, cohort distributions, assigned gene counts,
-PCA plots and quality assessment reports were generated.
+This step performs clinical metadata assessment, cohort
+characterization, library size evaluation, PCA-based outlier
+screening, and visualization of sample-level quality metrics.
 
-No additional PCA outlier candidates were identified.
-Reproduction of the original sample exclusions requires
-the complete pre-exclusion cohort.
+Quality assessment reports, summary tables, and plots are
+saved in `results/quality_assessment/`.
 
-## Pipeline Validation and Reproducibility
+### Expression Data Preparation and Gene Filtering
 
-The first three pipeline stages were successfully tested
-on the Arizona State University Sol HPC cluster using
-two paired-end human frontal cortex RNA-seq samples.
+Run from the repository root using the analysis environment:
 
-| Pipeline Stage | Validation Status |
-| --- | --- |
-| Read preprocessing | Passed |
-| Raw and filtered read quality assessment | Passed |
-| STAR alignment using an existing genome index | Passed |
-| Gene-level quantification | Passed |
-| MultiQC reporting | Passed |
-| Gene count matrix generation | Passed |
-| Comparison with original gene counts | Exact match |
+```bash
+Rscript -e '
+project_root <- normalizePath(".", mustWork = TRUE)
+rmarkdown::render(
+  input = file.path(project_root, "scripts",
+                    "06_create_expression_object.Rmd"),
+  params = list(project_dir = project_root),
+  knit_root_dir = project_root
+)
+'
+```
 
-Both validation samples achieved greater than 91%
-unique mapping efficiency using STAR 2.7.11a and
-the existing GRCh38 genome index constructed with
-Ensembl release 99 annotation.
+This step performs:
 
-The newly generated raw gene counts were identical
-to those obtained in the original analysis for both
-validation samples, with zero discrepancies across
-all genes.
+- Sample selection and metadata alignment.
+- Gene annotation using GENCODE v49.
+- Mitochondrial percentage calculation.
+- Removal of mitochondrial and hemoglobin genes.
+- Protein-coding gene selection.
+- Low-expression gene filtering.
+- Final cohort PCA and quality assessment.
+- Generation of expression objects for downstream analyses.
 
-Independent genome index generation, full-cohort
-reproducibility, and downstream workflow validation
-remain ongoing.
+The resulting filtered expression matrix, sample metadata,
+and gene annotations are saved as RDS and CSV files in
+`results/expression_data/` for downstream analyses.
+
 
 ## Data Availability
 
